@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Drives the real Epic Asset Manager window on a hidden X display. Run with --help."""
+import argparse, ctypes, json, os, pathlib, shutil, signal, subprocess, sys, time
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # threads only burn CPU on arrays this small
+
+REPO = pathlib.Path(__file__).resolve().parents[4]
+BIN = REPO / "build/epic-asset-manager"
+RUNS = pathlib.Path(os.environ.get("EAM_VERIFY_DIR", f"/tmp/eam-verify-{os.getuid()}"))
+SIZES = (13, 13.5, 14, 12, 11.5, 22, 18, 16, 15, 24)
+WEIGHTS = ("regular", "medium", "semibold", "bold")
+
+
+def die(why, code=1):
+    print(f"FAIL {why}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run_dir(a): return RUNS / a.run
+
+
+def state(a):
+    f = run_dir(a) / "state.json"
+    if not f.exists(): die(f"run '{a.run}' isn't launched; start it with: eam-drive --run {a.run} launch", 2)
+    return json.loads(f.read_text())
+
+
+def started(pid):
+    """Start time of a process, so a reused pid is never taken for ours. None when it's gone."""
+    try: fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    except OSError: return None
+    return None if fields[0] == "Z" else fields[19]
+
+
+def ours(s, name): return started(s[name]["pid"]) == s[name]["start"]
+
+
+# ---- Launching -------------------------------------------------------------------------------
+
+SHIMS = {
+    # The keyring is the production boundary: the real secret-tool reaches the user's own
+    # keyring even without a session bus, so it must never be on this app's PATH.
+    "secret-tool": '''v=$EAM_RUN/keyring; mkdir -p "$v"; op=$1; for k; do :; done
+echo "secret-tool $op type=$k" >> "$EAM_RUN/calls.log"
+case $op in store) cat > "$v/$k" ;; lookup) [ -f "$v/$k" ] && cat "$v/$k" ;; clear) rm -f "$v/$k" ;; esac''',
+    "xdg-open": 'echo "xdg-open $1" >> "$EAM_RUN/calls.log"',
+    "zenity": '''echo "zenity $*" >> "$EAM_RUN/calls.log"
+[ -s "$EAM_RUN/pick" ] || exit 1; cat "$EAM_RUN/pick"; rm "$EAM_RUN/pick"''',
+}
+
+
+def seed(d):
+    home = d / "home"
+    engine = home / "Documents/Unreal Engine/5.4.4"
+    (engine / "Engine/Build").mkdir(parents=True)
+    (engine / "Engine/Build/Build.version").write_text(json.dumps(dict(MajorVersion=5, MinorVersion=4, PatchVersion=4, BranchName="++UE5+Release-5.4")))
+    editor = engine / "Engine/Binaries/Linux/UnrealEditor"
+    editor.parent.mkdir(parents=True)
+    editor.write_text(f'#!/bin/sh\necho "UnrealEditor $*" >> "{d}/calls.log"\n')
+    editor.chmod(0o755)
+    for name, wants, about in (("Island", "5.4", "A walk on an island"), ("Racer", "4.27", "Fast cars")):
+        p = home / "Documents/Unreal Projects" / name
+        (p / "Saved/Logs").mkdir(parents=True)
+        (p / f"{name}.uproject").write_text(json.dumps(dict(FileVersion=3, EngineAssociation=wants, Description=about, VerifyKeep="untouched")))
+        (p / f"Saved/Logs/{name}.log").write_text("First line\nLogInit: Verification marker\n")
+    (home / "Documents/EpicVault").mkdir()
+
+
+def spawn(cmd, log, env, **kw):
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(log, "ab"), stderr=subprocess.STDOUT, env=env, start_new_session=True, **kw)
+    return dict(pid=p.pid, start=started(p.pid))
+
+
+def launch(a):
+    d = run_dir(a)
+    if (d / "state.json").exists(): die(f"run '{a.run}' exists; `stop` it or choose another --run")
+    if not BIN.exists(): die("nothing is built; run ./build.sh")
+    for t in ("Xvfb", "import", "fc-match"):
+        if not shutil.which(t): die(f"{t} is missing (Xvfb: xorg-server-xvfb, import: imagemagick, fc-match: fontconfig)")
+    if d.exists(): shutil.rmtree(d)
+    (d / "bin").mkdir(parents=True); (d / "runtime").mkdir(mode=0o700)
+    for name, body in SHIMS.items():
+        f = d / "bin" / name; f.write_text("#!/bin/sh\n" + body + "\n"); f.chmod(0o755)
+    (d / "calls.log").touch()
+    if not a.empty: seed(d)
+    else: (d / "home").mkdir()
+    r, w = os.pipe()
+    x = spawn(["Xvfb", "-displayfd", str(w), "-screen", "0", "1240x800x24", "-nolisten", "tcp"], d / "x.log", dict(os.environ), pass_fds=(w,))
+    os.close(w)
+    display = ":" + os.read(r, 16).decode().strip()
+    env = {k: v for k, v in os.environ.items() if k in ("LANG", "USER", "LOGNAME", "SHELL")}
+    env.update(PATH=f"{d}/bin:/usr/local/bin:/usr/bin:/bin", HOME=str(d / "home"), DISPLAY=display, EAM_RUN=str(d),
+               XDG_CONFIG_HOME=str(d / "home/.config"), XDG_CACHE_HOME=str(d / "home/.cache"), XDG_DATA_HOME=str(d / "home/.local/share"),
+               XDG_RUNTIME_DIR=str(d / "runtime"), DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
+    app = spawn([str(BIN), *a.args], d / "app.log", env, cwd=d)
+    (d / "state.json").write_text(json.dumps(dict(display=display, x=x, app=app, mtime=BIN.stat().st_mtime)))
+    a.text, a.timeout = "Settings", 20
+    wait(a)
+    print(f"READY run={a.run} display={display} pid={app['pid']} home={d}/home")
+
+
+def doctor(a):
+    s, bad = state(a), []
+    if not ours(s, "x"): bad.append("the display is gone")
+    if not ours(s, "app"): bad.append(f"the app is gone; see {run_dir(a)}/app.log")
+    else:
+        env = open(f"/proc/{s['app']['pid']}/environ").read().split("\0")
+        if f"HOME={run_dir(a)}/home" not in env: bad.append("the app doesn't use the disposable home")
+        if os.readlink(f"/proc/{s['app']['pid']}/exe") != str(BIN): bad.append("the running program was rebuilt or replaced since launch")
+    newest = max(p.stat().st_mtime for d in ("core", "desktop") for p in (REPO / d).glob("*.blood") if not p.name.endswith("_tests.blood") and p.name != "preview.blood")
+    if newest > BIN.stat().st_mtime: bad.append("the sources are newer than the build; run ./build.sh and launch again")
+    if not bad and not find(a, "Settings"): bad.append("the window shows no sidebar")
+    if bad: die("; ".join(bad))
+    print(f"OK run={a.run} pid={s['app']['pid']} display={s['display']}")
+
+
+def stop(a):
+    s, d = state(a), run_dir(a)
+    for name in ("app", "x"):
+        if not ours(s, name): continue
+        os.kill(s[name]["pid"], signal.SIGTERM)
+        for _ in range(30):
+            if not ours(s, name): break
+            time.sleep(0.1)
+        else: os.kill(s[name]["pid"], signal.SIGKILL)
+    shutil.rmtree(d)
+    print(f"STOPPED {a.run}; evidence stays in {evidence(a)}")
+
+
+# ---- Looking ---------------------------------------------------------------------------------
+
+def evidence(a):
+    d = REPO / "build/verify" / a.run
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def grab(a, path=None):
+    s = state(a)
+    if not ours(s, "app"): die(f"the app is gone; see {run_dir(a)}/app.log")
+    out = path or run_dir(a) / "now.png"
+    subprocess.run(["import", "-window", "root", "-depth", "8", str(out)], check=True, env={**os.environ, "DISPLAY": s["display"]})
+    return out
+
+
+def font(weight, size, cache={}):
+    from PIL import ImageFont
+    if weight not in cache:
+        cache[weight] = subprocess.run(["fc-match", "-f", "%{file}", "monospace" if weight == "mono" else f"sans-serif:{weight}"], capture_output=True, text=True).stdout
+    return ImageFont.truetype(cache[weight], size)
+
+
+def template(text, weight, size, dx, dy):
+    """`text` drawn like the app does, without snapping to pixels, `dx`/`dy` eighths of a pixel off."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    f = font(weight, size * 8)
+    l, t, r, b = f.getbbox(text)
+    w, h = int((r - l) / 8) + 2, int((b - t) / 8) + 2
+    m = Image.new("L", (w * 8, h * 8)); ImageDraw.Draw(m).text((dx - l, dy - t), text, font=f, fill=255)
+    T = np.asarray(m.resize((w, h), Image.BOX), dtype=np.float32)
+    T = T - T.mean()
+    return T / max(float(np.sqrt((T * T).sum())), 1e-6)
+
+
+def find(a, text):
+    """Boxes (score, x, y, w, h) where the window shows `text`, from top to bottom."""
+    import numpy as np
+    from PIL import Image
+    img = np.asarray(Image.open(grab(a)).convert("RGB"), dtype=np.float32).max(axis=2)
+    x0, y0, x1, y1 = a.within or (0, 0, img.shape[1], img.shape[0])
+    img = img[y0:y1, x0:x1]
+    H, W = img.shape
+    F = np.fft.rfft2(img)
+    pad = lambda m: np.pad(m, ((1, 0), (1, 0))).cumsum(0, dtype=np.float64).cumsum(1)
+    I, I2 = pad(img), pad(img * img)
+    # A coarse look with one phase per font, then every phase where that looked promising.
+    rough = []
+    for weight in WEIGHTS + ("mono",):
+        for size in SIZES:
+            T = template(text, weight, size, 0, 2)
+            h, w = T.shape
+            if w >= W or h >= H: continue
+            corr = np.fft.irfft2(F * np.conj(np.fft.rfft2(T, (H, W))), (H, W))[:H - h + 1, :W - w + 1]
+            box = lambda S: S[h:, w:] - S[:-h, w:] - S[h:, :-w] + S[:-h, :-w]
+            var = box(I2) - box(I) ** 2 / (w * h)
+            score = np.where(var > 25 * w * h, np.abs(corr) / np.sqrt(np.maximum(var, 1)), 0)
+            for y, x in np.argwhere(score >= a.min_score - 0.2)[:4000].tolist(): rough.append((float(score[y, x]), x, y, weight, size))
+    near = []
+    for c in sorted(rough, reverse=True):
+        if sum(abs(c[1] - o[1]) < 4 and abs(c[2] - o[2]) < 4 for o in near) < 3: near.append(c)
+        if len(near) == 60: break
+    hits = []
+    for _, cx, cy, weight, size in near:
+        best = (0, 0, 0, 0, 0)
+        for dx in (0, 2, 4, 6):
+            for dy in (0, 2, 4, 6):
+                T = template(text, weight, size, dx, dy)
+                h, w = T.shape
+                for y in range(max(cy - 1, 0), cy + 2):
+                    for x in range(max(cx - 1, 0), cx + 2):
+                        p = img[y:y + h, x:x + w]
+                        if p.shape != T.shape: continue
+                        p = p - p.mean()
+                        best = max(best, (float(abs((p * T).sum())) / max(float(np.sqrt((p * p).sum())), 1), x + x0, y + y0, w, h))
+        if best[0] >= a.min_score: hits.append(best)
+    out = []
+    for hit in sorted(hits, reverse=True):
+        if all(abs(hit[1] - o[1]) > 6 or abs(hit[2] - o[2]) > 6 for o in out): out.append(hit)
+    return sorted(out, key=lambda o: (o[2], o[1]))
+
+
+def wait(a):
+    end = time.time() + a.timeout
+    while True:
+        hits = find(a, a.text)
+        if hits: print(f"SEEN '{a.text}' " + " ".join(f"({x + w // 2},{y + h // 2} score {s:.2f})" for s, x, y, w, h in hits)); return hits
+        if time.time() > end: die(f"'{a.text}' didn't appear within {a.timeout:g} s; last screen: {run_dir(a)}/now.png")
+        time.sleep(0.3)
+
+
+def gone(a):
+    end = time.time() + a.timeout
+    while find(a, a.text):
+        if time.time() > end: die(f"'{a.text}' is still shown")
+        time.sleep(0.3)
+    print(f"GONE '{a.text}'")
+
+
+def shot(a):
+    print(grab(a, evidence(a) / f"{a.name}.png"))
+
+
+def keep(a):
+    """Copies what the app did outside its window next to the screenshots. Never the keyring."""
+    d, e = run_dir(a), evidence(a)
+    state(a)
+    for src, name in ((d / "calls.log", "calls.log"), (d / "app.log", "app.log"), (d / "home/.config/epic-asset-manager/settings.json", "settings.json")):
+        if src.exists(): shutil.copy(src, e / f"{a.name}-{name}"); print(e / f"{a.name}-{name}")
+
+
+# ---- Acting ----------------------------------------------------------------------------------
+
+class Input:
+    def __init__(self, a):
+        self.x, self.t = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x.XKeysymToKeycode.restype = ctypes.c_ubyte
+        self.x.XkbKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_int, ctypes.c_int]
+        self.x.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        self.x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        for f in ("XTestFakeKeyEvent", "XTestFakeButtonEvent"): getattr(self.t, f).argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.t.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        s = state(a)
+        if not ours(s, "app") or not ours(s, "x"): die("the app isn't running; run doctor")
+        self.d = self.x.XOpenDisplay(s["display"].encode())
+        if not self.d: die("can't reach the display")
+
+    def sync(self, pause=0.04): self.x.XSync(self.d, 0); time.sleep(pause)
+
+    def click(self, x, y, button=1, times=1):
+        self.t.XTestFakeMotionEvent(self.d, -1, x, y, 0); self.sync(0.1)
+        for _ in range(times):
+            for down in (1, 0): self.t.XTestFakeButtonEvent(self.d, button, down, 0); self.sync()
+
+    def press(self, sym, ctrl=False):
+        code = self.x.XKeysymToKeycode(self.d, sym)
+        if not code: die(f"no key for {sym:#x}")
+        shift = self.x.XkbKeycodeToKeysym(self.d, code, 0, 0) != sym
+        mods = ([0xffe3] if ctrl else []) + ([0xffe1] if shift else [])
+        codes = [self.x.XKeysymToKeycode(self.d, m) for m in mods] + [code]
+        for c in codes: self.t.XTestFakeKeyEvent(self.d, c, 1, 0)
+        for c in reversed(codes): self.t.XTestFakeKeyEvent(self.d, c, 0, 0)
+        self.sync(0.02)
+
+
+KEYS = dict(enter=0xff0d, escape=0xff1b, tab=0xff09, backspace=0xff08, delete=0xffff, home=0xff50, end=0xff57)
+
+
+def click(a):
+    hits = wait(a)
+    if len(hits) > 1 and a.nth is None: die(f"'{a.text}' is shown {len(hits)} times; add --nth N (from the top, starting at 1) or --within X0,Y0,X1,Y1")
+    if a.nth and a.nth > len(hits): die(f"'{a.text}' is shown only {len(hits)} times")
+    _, x, y, w, h = hits[(a.nth or 1) - 1]
+    Input(a).click(x + w // 2, y + h // 2)
+    time.sleep(0.4)
+    print(f"CLICKED '{a.text}' at {x + w // 2},{y + h // 2}")
+
+
+def type_(a):
+    i = Input(a)
+    for ch in a.text: i.press(ord(ch))
+    time.sleep(0.3); print(f"TYPED {len(a.text)} characters")
+
+
+def key(a):
+    *mods, name = a.combo.lower().split("+")
+    if mods not in ([], ["ctrl"]) or (name not in KEYS and len(name) != 1): die(f"unknown key; use a letter, ctrl+<letter> or one of {', '.join(KEYS)}")
+    Input(a).press(KEYS.get(name) or ord(name), ctrl=bool(mods))
+    time.sleep(0.3); print(f"PRESSED {a.combo}")
+
+
+def scroll(a):
+    x, y = a.at
+    Input(a).click(x, y, 5 if a.steps > 0 else 4, abs(a.steps))
+    time.sleep(0.5); print(f"SCROLLED {a.steps} at {x},{y}")
+
+
+def pick(a):
+    """Decides what the next folder dialog answers."""
+    state(a)
+    p = pathlib.Path(a.folder).resolve()
+    if not p.is_relative_to(run_dir(a).resolve()): die(f"pick a folder below {run_dir(a)}")
+    p.mkdir(parents=True, exist_ok=True)
+    (run_dir(a) / "pick").write_text(f"{p}\n"); print(f"NEXT DIALOG {p}")
+
+
+def main():
+    nums = lambda n: lambda s: tuple(int(v) for v in s.split(",")) if s.count(",") == n - 1 else die(f"expected {n} numbers")
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run", default="main", help="name of the instance; different names run side by side")
+    p.set_defaults(within=None, min_score=0.9)
+    sub = p.add_subparsers(required=True, metavar="command")
+    def cmd(name, f, about, *args):
+        c = sub.add_parser(name, help=about); c.set_defaults(f=f)
+        for names, kw in args: c.add_argument(*names, **kw)
+    text = (("text",), dict(help="text as shown, in one line"))
+    within = (("--within",), dict(type=nums(4), metavar="X0,Y0,X1,Y1", help="look only here"))
+    score = (("--min-score",), dict(type=float, default=0.9))
+    limit = lambda s: (("--timeout",), dict(type=float, default=s))
+    cmd("launch", launch, "start the app with a disposable home", (("--empty",), dict(action="store_true", help="no engine and no projects")), (("args",), dict(nargs="*", help="arguments for the app")))
+    cmd("doctor", doctor, "is this instance worth driving?")
+    cmd("wait", wait, "wait for text", text, within, score, limit(10))
+    cmd("gone", gone, "wait until text is gone", text, within, score, limit(10))
+    cmd("click", click, "click text", text, within, score, limit(10), (("--nth",), dict(type=int)))
+    cmd("type", type_, "type into the focused field", text)
+    cmd("key", key, "press a key", (("combo",), {}))
+    cmd("scroll", scroll, "scroll down (or up, when negative)", (("steps",), dict(type=int)), (("--at",), dict(type=nums(2), default=(700, 500), metavar="X,Y")))
+    cmd("pick", pick, "set the answer of the next folder dialog", (("folder",), {}))
+    cmd("shot", shot, "save a screenshot as evidence", (("name",), {}))
+    cmd("keep", keep, "save calls.log, app.log and settings.json as evidence", (("name",), {}))
+    cmd("stop", stop, "stop what launch started and delete its home")
+    a = p.parse_args(); a.f(a)
+
+
+main()

@@ -1,0 +1,13 @@
+namespace eam.version
+
+test "versions compare as numbers" {
+    assert compare("5.10", "5.9") is .Greater
+    assert compare("4.27", "5.0") is .Less
+    assert compare("5.3", "5.3.0") is .Equal
+    assert compare("main", "4.0") is .Less
+}
+
+test "minor version" {
+    assert minor("5.3.2") == "5.3"
+    assert minor("5") == "5"
+}

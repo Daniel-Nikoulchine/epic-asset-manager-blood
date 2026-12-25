@@ -1,0 +1,125 @@
+/// Unreal Engine installs on this computer.
+namespace eam.engine
+
+
+@derive(Eq, Show)
+pub struct Engine {
+    pub path: str
+    /// The key Unreal registered the install under, which projects refer to.
+    pub guid: str = ""
+    pub version: str = ""
+    pub branch: str = ""
+}
+
+/// How projects should refer to this engine.
+pub fn Engine.association(e: Engine) -> str { if e.guid.is_empty() { e.path.clone() } else { e.guid.clone() } }
+
+pub fn Engine.label(e: Engine) -> str {
+    if e.version.is_empty() { "Unreal Engine (${e.branch})" } else { "Unreal Engine ${e.version}" }
+}
+
+/// Finds the engine a project asks for, by key, by folder, or by version such as `5.3`.
+pub fn find_for(engines: Vec<Engine>, association: str) -> Option<u64> {
+    if association.is_empty() { return .None }
+    for i in 0..engines.len() {
+        if engines[i].guid == association || engines[i].path == association { return .Some(i) }
+    }
+    for i in 0..engines.len() {
+        if !engines[i].version.is_empty() && eam.version.minor(engines[i].version) == association { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads `Install.ini`: key and folder of each registered install.
+pub fn parse_installs(ini: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for raw in ini.lines() {
+        let line = raw.trim().clone()
+        if line.starts_with("[") { inside = line == "[Installations]"; continue }
+        let eq = line.find("=") ?? continue
+        if !inside { continue }
+        let key = line[0..eq].trim().clone()
+        let path = line[eq + 1..].trim().clone()
+        while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        if key.starts_with("{") && key.ends_with("}") { key = key[1..key.len() - 1].clone() }
+        if !path.is_empty() { out.push((key, path)) }
+    }
+    out
+}
+
+/// Reads the engine in `path`, or nothing when there is none.
+pub fn read(path: str, guid: str) -> Option<Engine> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(path, "Engine/Build/Build.version")) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    let major = eam.json.number(v, "MajorVersion")
+    let version = if major == 0 { "" } else { "$major.${eam.json.number(v, "MinorVersion")}.${eam.json.number(v, "PatchVersion")}" }
+    .Some(Engine { path: path.clone(), guid: guid.clone(), version, branch: eam.json.text(v, "BranchName") })
+}
+
+/// Every engine registered with Unreal under `home`, or lying in one of `dirs` or directly below.
+pub fn scan(home: str, dirs: Vec<str>) -> Vec<Engine> needs { std.sys.Fs } {
+    let out: Vec<Engine> = []
+    let ini = std.sys.Fs.read_text(std.path.join(home, ".config/Epic/UnrealEngine/Install.ini")) ?? ""
+    for (guid, path) in parse_installs(ini) { add(mut out, path, guid) }
+    for d in dirs {
+        add(mut out, d, "")
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.kind is .Dir | .Symlink { add(mut out, std.path.join(d, e.name), "") }
+        }
+    }
+    out.sort_by { a, b => eam.version.compare(b.version, a.version) }
+    out
+}
+
+fn add(mut out: Vec<Engine>, path: str, guid: str) needs { std.sys.Fs } {
+    for e in out { if e.path == path { return } }
+    if read(path, guid) is .Some(e) { out.push(e) }
+}
+
+/// The editor program of the engine in `path`.
+pub fn editor(path: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["UnrealEditor", "UE4Editor"] {
+        let p = std.path.join(path, "Engine/Binaries/Linux/$name")
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    .None
+}
+
+/// A build of the engine Epic offers for Linux.
+@derive(Eq, Show)
+pub struct Offer {
+    pub name: str
+    pub version: str
+    pub size: u64 = 0
+    pub url: str = ""
+    pub created: str = ""
+}
+
+/// Reads Epic's list of Linux downloads, keeping the engines and leaving out plugins.
+pub fn parse_offers(body: str) -> Vec<Offer> fails { std.json.Bad } {
+    let out: Vec<Offer> = []
+    for b in eam.json.list(std.json.Value.parse(body)?, "blobs") {
+        let name = eam.json.text(b, "name")
+        if offer_version(name) is .Some(version) {
+            out.push(Offer { name, version, size: eam.json.number(b, "size"), url: eam.json.text(b, "url"), created: eam.json.text(b, "createdAt") })
+        }
+    }
+    out.sort_by { a, b => eam.version.compare(b.version, a.version) }
+    out
+}
+
+/// `Linux_Unreal_Engine_5.7.3.zip` gives `5.7.3`; `..._5.7.0_preview-1.zip` gives `5.7.0-preview-1`.
+/// The answer names a folder, so anything but digits, dots and that suffix is refused.
+pub fn offer_version(name: str) -> Option<str> {
+    let head = "Linux_Unreal_Engine_"
+    if !name.starts_with(head) || !name.ends_with(".zip") { return .None }
+    let rest = name[head.len()..name.len() - 4].clone().replace("_preview", "-preview")
+    let cut = rest.find("-") ?? rest.len()
+    for p in rest[0..cut].clone().split(".") { let _ = std.num.parse_u64(p) ?? return .None }
+    if cut < rest.len() {
+        if !rest[cut..].starts_with("-preview-") { return .None }
+        let _ = std.num.parse_u64(rest[cut + 9..]) ?? return .None
+    }
+    .Some(rest)
+}

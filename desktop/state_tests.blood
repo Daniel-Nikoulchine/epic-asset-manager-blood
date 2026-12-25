@@ -1,0 +1,136 @@
+/// The window's behaviour, message by message, without a window.
+namespace eam.desktop
+
+fn tell(mut s: State, move m: Msg) { let c = ui.Cmds.new<Msg>(); on(mut s, move m, mut c); c.drain(|move _e| {}) }
+
+fn thing(id: str, category: str) -> eam.library.Item {
+    eam.library.Item { id: id.clone(), catalog: "ue", title: "Thing $id", kind: .Asset, categories: [category.clone()], image: "https://x/$id.png", releases: [eam.library.Release { id: "r$id" }] }
+}
+
+fn signed_in() -> State {
+    let s = State.start(eam.settings.Settings { vaults: ["/v"], projects: ["/p"], engines: ["/e"] })
+    tell(mut s, .From { event: .SignedIn { session: eam.auth.Session { account_id: "a", access_token: "t", access_until: 9 } } })
+    tell(mut s, .From { event: .Items { items: [thing("1", "Rocks & Cliffs"), thing("2", "Water"), thing("3", "Water")] } })
+    s.outbox = []
+    s
+}
+
+test "signing in loads the library once" {
+    let s = State.start(eam.settings.Settings {})
+    let session = eam.auth.Session { account_id: "a", access_token: "t", access_until: 9 }
+    tell(mut s, .From { event: .SignedIn { session: session.clone() } })
+    tell(mut s, .From { event: .SignedIn { session } })
+    let n: u64 = 0
+    for j in s.outbox { if j is .Library { n += 1 } }
+    assert n == 1
+}
+
+test "a category with an ampersand still filters" {
+    let s = signed_in()
+    assert s.categories == ["Rocks & Cliffs", "Water"]
+    tell(mut s, .PickCategory { ix: 1 })
+    assert s.shown == [0u64]
+    tell(mut s, .PickCategory { ix: 0 })
+    assert s.shown.len() == 3
+}
+
+test "downloaded and favourites narrow the list" {
+    let s = signed_in()
+    tell(mut s, .From { event: .Local { engines: [], projects: [], have: ["r2"] } })
+    tell(mut s, .OnlyDownloaded)
+    assert s.shown == [1u64]
+    tell(mut s, .OnlyDownloaded)
+    tell(mut s, .Favorite { id: "3" })
+    tell(mut s, .OnlyFavorites)
+    assert s.shown == [2u64]
+    assert s.unsaved
+}
+
+test "each picture is asked for once" {
+    let s = signed_in()
+    tell(mut s, .Find { text: "thing" })
+    let n: u64 = 0
+    for j in s.outbox { if j is .Picture { .. } { n += 1 } }
+    assert n == 0
+    assert s.asked.len() == 3
+}
+
+test "two downloads run and the third waits" {
+    let s = signed_in()
+    for id in ["1", "2", "3"] { tell(mut s, .Open { id: id.clone() }); tell(mut s, .Download) }
+    assert s.tasks[0].stand is .Running && s.tasks[1].stand is .Running && s.tasks[2].stand is .Waiting
+    let first = s.tasks[0].id
+    tell(mut s, .Pause { task: first })
+    assert s.tasks[0].stand is .Pausing
+    assert s.orders.lookup(first) == .Some(.Pause)
+    tell(mut s, .From { event: .Ended { task: first, end: .Paused } })
+    assert s.tasks[0].stand is .Paused
+    assert s.tasks[2].stand is .Running
+    // Cancelling a paused one goes through a worker, which removes its files.
+    s.outbox = []
+    tell(mut s, .Cancel { task: first })
+    assert s.outbox.len() == 1 && s.orders.lookup(first) == .Some(.Cancel)
+}
+
+test "the same download isn't started twice" {
+    let s = signed_in()
+    tell(mut s, .Open { id: "1" })
+    tell(mut s, .Download)
+    tell(mut s, .Download)
+    assert s.tasks.len() == 1
+}
+
+test "deleting needs a yes" {
+    let s = signed_in()
+    tell(mut s, .Ask { question: .Delete { release: "r1", title: "Thing" } })
+    tell(mut s, .No)
+    assert s.outbox.is_empty()
+    tell(mut s, .Ask { question: .Delete { release: "r1", title: "Thing" } })
+    tell(mut s, .Yes)
+    assert s.outbox == [Job.Delete { release: "r1" }]
+}
+
+test "speed comes from fetched bytes over time" {
+    let s = signed_in()
+    tell(mut s, .GetEngine { version: "5.5" })
+    let id = s.tasks[0].id
+    s.now_ns = 1_000_000_000
+    tell(mut s, .From { event: .Progress { task: id, progress: eam.download.Progress { stage: .Fetching, fetched: 1000 } } })
+    s.now_ns = 3_000_000_000
+    tell(mut s, .From { event: .Progress { task: id, progress: eam.download.Progress { stage: .Fetching, fetched: 5000 } } })
+    assert s.tasks[0].speed == 2000
+}
+
+test "bad project names are refused before anything is downloaded" {
+    let s = signed_in()
+    tell(mut s, .Open { id: "1" })
+    tell(mut s, .NewName { text: "../x" })
+    tell(mut s, .CreateProject)
+    assert s.tasks.is_empty() && s.notes.len() == 1
+}
+
+test "launcher links name their item" {
+    assert link_name("com.epicgames.launcher://ue/marketplace/product/Rocks?x=1") == "Rocks"
+    assert link_name("--frames") == ""
+}
+
+test "sizes read well" {
+    assert bytes_text(999) == "999 B"
+    assert bytes_text(1_500) == "1.5 KB"
+    assert bytes_text(27_345_000_000) == "27.3 GB"
+}
+
+test "short keeps characters whole" { assert short("aé", 2) == "a…" }
+
+test "every page draws at a small size" {
+    let s = signed_in()
+    s.tasks = [Task { id: 1, work: .EpicEngine { version: "5" }, title: "Engine" }]
+    s.log = .Some(("/x.log", "one\n\ntwo"))
+    s.open = .Some("1")
+    for p in [Page.Library, Page.Fab, Page.Engines, Page.Projects, Page.Downloads, Page.Settings] {
+        s.page = p
+        let w = ui.Scene.open<Msg>(64, 500.0, 400.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("window")) is .Some(_)
+    }
+}

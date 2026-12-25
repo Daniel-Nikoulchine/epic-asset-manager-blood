@@ -1,0 +1,14 @@
+/// `core` is everything but the window, so its tests need neither a screen nor C code.
+/// `pkg` holds Blood's own UI packages, copied there by `setup.sh`.
+Workspace {
+    members: [
+        "core", "desktop", "pkg/abi", "pkg/verify", "pkg/ui", "pkg/ui/app", "pkg/ui/authority",
+        "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.23"
+}

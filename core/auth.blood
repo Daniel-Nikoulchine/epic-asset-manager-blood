@@ -1,0 +1,76 @@
+/// The rules of an Epic sign-in: when a token is still good, and what to do when it isn't.
+namespace eam.auth
+
+/// A token closer than this to its end counts as over, so a request can't outlive it.
+const MARGIN_SECS: i64 = 600
+
+/// Epic's own launcher client. Its id and secret are public and the same for every install.
+pub const CLIENT_ID: str = "34a02cf8f4414e29b15921876da36f9a"
+pub const CLIENT_SECRET: str = "daafbccc737745039dffe53d94fc76cf"
+
+/// The page where the user signs in and receives an authorization code to paste.
+pub const LOGIN_URL: str = "https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode"
+
+/// A signed-in account. Showing it leaves the tokens out, so they can't end up in a log.
+@derive(Eq, std.Json)
+pub struct Session {
+    pub account_id: str
+    pub name: str = ""
+    pub access_token: str
+    /// Unix seconds.
+    pub access_until: i64
+    pub refresh_token: str = ""
+    pub refresh_until: i64 = 0
+}
+
+impl std.Show for Session {
+    fn show(x: Self, mut s: str) { s.push("Session of ${x.name}") }
+}
+
+/// What must happen before a saved session can be used.
+@derive(Copy, Eq, Show)
+pub enum Step { Verify, Refresh, SignIn }
+
+pub fn Session.next_step(s: Session, now: i64) -> Step {
+    if !s.access_token.is_empty() && s.access_until - now > MARGIN_SECS { .Verify }
+    else if !s.refresh_token.is_empty() && s.refresh_until - now > MARGIN_SECS { .Refresh }
+    else { .SignIn }
+}
+
+/// Reads the token service's answer to a sign-in or refresh.
+pub fn parse_session(body: str) -> Option<Session> fails { std.json.Bad } {
+    let v = std.json.Value.parse(body)?
+    let s = Session {
+        account_id: eam.json.text(v, "account_id")
+        name: eam.json.text(v, "displayName")
+        access_token: eam.json.text(v, "access_token")
+        access_until: unix_secs(eam.json.text(v, "expires_at"))
+        refresh_token: eam.json.text(v, "refresh_token")
+        refresh_until: unix_secs(eam.json.text(v, "refresh_expires_at"))
+    }
+    if s.access_token.is_empty() || s.account_id.is_empty() { .None } else { .Some(s) }
+}
+
+/// RFC 3339 to Unix seconds; a date that can't be read is long past.
+fn unix_secs(s: str) -> i64 {
+    let t = std.time.parse_rfc3339(s) ?? return 0
+    t.ns / 1_000_000_000
+}
+
+/// Finds the authorization code in what the user pasted: the bare code, or the whole JSON
+/// answer the sign-in page shows.
+pub fn code_from_paste(text: str) -> Option<str> {
+    let t = text.trim().clone()
+    let code = if t.starts_with("{") {
+        let v = std.json.Value.parse(t) ?? return .None
+        let c = eam.json.text(v, "authorizationCode")
+        if c.is_empty() { eam.json.text(v, "sid") } else { c }
+    } else { t }
+    if code.is_empty() || code.len() > 200 { return .None }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok { return .None }
+    }
+    .Some(code)
+}

@@ -1,0 +1,88 @@
+/// Engines, projects and settings on an in-memory disk.
+namespace eam.local_tests
+
+const VERSION: str = r#"{"MajorVersion":5,"MinorVersion":3,"PatchVersion":2,"Changelist":1,"BranchName":"++UE5+Release-5.3"}"#
+
+test "Install.ini" {
+    let got = eam.engine.parse_installs("[Other]\nX=/no\n[Installations]\n{AB-1}=/opt/UE_5/\nUE_4=/opt/4\n\nbroken")
+    assert got == [("AB-1", "/opt/UE_5"), ("UE_4", "/opt/4")]
+}
+
+test "engines are found once, newest first" {
+    provide { std.sys.MemFs } {
+        for d in ["/opt/a", "/opt/b", "/opt/none", "/h/.config/Epic/UnrealEngine"] { std.sys.Fs.make_dir_all(d)? }
+        for d in ["/opt/a", "/opt/b"] { std.sys.Fs.make_dir_all("$d/Engine/Build")? }
+        std.sys.write_text("/opt/a/Engine/Build/Build.version", VERSION)?
+        std.sys.write_text("/opt/b/Engine/Build/Build.version", VERSION.replace(":3", ":10"))?
+        std.sys.write_text("/h/.config/Epic/UnrealEngine/Install.ini", "[Installations]\n{K}=/opt/a\n")?
+        let e = eam.engine.scan("/h", ["/opt"])
+        assert [x.version.clone() for x in e] == ["5.10.2", "5.3.2"]
+        assert e[1].guid == "K"
+        assert e[1].association() == "K"
+        assert e[0].association() == "/opt/b"
+        assert eam.engine.find_for(e, "5.3") == .Some(1)
+        assert eam.engine.find_for(e, "K") == .Some(1)
+        assert eam.engine.find_for(e, "/opt/b") == .Some(0)
+        assert eam.engine.find_for(e, "") is .None
+        assert eam.engine.editor("/opt/a") is .None
+    }
+}
+
+test "engine downloads" {
+    assert eam.engine.offer_version("Linux_Unreal_Engine_5.7.3.zip") == .Some("5.7.3")
+    assert eam.engine.offer_version("Linux_Unreal_Engine_5.7.0_preview-1.zip") == .Some("5.7.0-preview-1")
+    for bad in ["Linux_Bridge_5.7.zip", "Linux_Unreal_Engine_../x.zip", "Linux_Unreal_Engine_5.7.3-x.zip", "Linux_Unreal_Engine_.zip"] {
+        assert eam.engine.offer_version(bad) is .None
+    }
+    let o = eam.engine.parse_offers(r#"{"blobs":[{"name":"Linux_Unreal_Engine_5.6.1.zip","size":5,"url":"u"},{"name":"Linux_Unreal_Engine_5.7.3.zip"},{"name":"Linux_Fab_1.zip"}]}"#)?
+    assert [x.version.clone() for x in o] == ["5.7.3", "5.6.1"]
+}
+
+test "projects and their logs" {
+    provide { std.sys.MemFs } {
+        for d in ["/p/Game/Content/Deep", "/p/Game/Saved/Logs", "/p/Game/Saved/Crashes/c1", "/p/sub/Other"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/p/Game/Game.uproject", r#"{"FileVersion":3,"EngineAssociation":"5.3","Description":"Hi","Custom":{"A":[1,2]}}"#)?
+        std.sys.write_text("/p/Game/Content/Deep/No.uproject", "{}")?
+        std.sys.write_text("/p/sub/Other/other.uproject", "not json")?
+        std.sys.write_text("/p/Game/Saved/Logs/Game.log", "x")?
+        std.sys.write_text("/p/Game/Saved/Logs/readme.txt", "x")?
+        std.sys.write_text("/p/Game/Saved/Crashes/c1/Crash.LOG", "x")?
+        let found = eam.project.scan(["/p", "/p/Game", "/missing"])
+        assert [p.name.clone() for p in found] == ["Game", "other"]
+        assert found[0].engine == "5.3"
+        assert found[0].dir() == "/p/Game"
+        assert eam.project.logs("/p/Game").len() == 2
+
+        eam.project.set_engine("/p/Game/Game.uproject", "K")?
+        let v = std.json.Value.parse(std.sys.Fs.read_text("/p/Game/Game.uproject")?)?
+        assert eam.json.text(v, "EngineAssociation") == "K"
+        assert eam.json.child(v, "Custom").encode() == r#"{"A":[1,2]}"#
+        assert (try eam.project.with_engine("oops", "K")).is_err()
+    }
+}
+
+test "project names" {
+    assert eam.project.is_valid_name("My_Game2")
+    for bad in ["", "2Fast", "a-b", "a/b", "_x", "ThisNameIsFarTooLongForUnreal"] { assert !eam.project.is_valid_name(bad) }
+}
+
+test "settings survive a round trip and a damaged file" {
+    provide { std.sys.MemFs } {
+        let p = eam.settings.Places { home: "/h", config: "/h/c", cache: "/h/k" }
+        let s = eam.settings.load(p)
+        assert s.vaults == ["/h/Documents/EpicVault"]
+        s.favorites.push("x")
+        s.last_engine.insert("/p", "/e")
+        eam.settings.save(p, s)?
+        assert eam.settings.load(p) == s
+        std.sys.write_text("/h/c/settings.json", "{")?
+        assert eam.settings.load(p) == eam.settings.defaults(p)
+        assert std.sys.Fs.read_text("/h/c/settings.json.damaged")? == "{"
+    }
+}
+
+test "older settings files keep working" {
+    let s = std.json.decode<eam.settings.Settings>(r#"{"dark":false}"#)?
+    assert !s.dark
+    assert s.favorites.is_empty()
+}

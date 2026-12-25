@@ -1,0 +1,67 @@
+namespace eam.library
+
+fn item(title: str, categories: Vec<str>, updated: str) -> Item {
+    Item { id: title.clone(), catalog: "ue", title: title.clone(), kind: kind_of(categories), categories: categories.clone(), updated: updated.clone() }
+}
+
+test "catalog answers" {
+    let body = r#"{"id1":{"id":"id1","namespace":"ue","title":"Forest","description":"short","longDescription":"<p>Tall &amp; green</p><ul><li>One</li></ul>",
+        "categories":[{"path":"assets/environments"},{"path":"assets"}],"keyImages":[{"type":"Featured","url":"f"},{"type":"Thumbnail","url":"t"}],
+        "releaseInfo":[{"id":"r1","appId":"Forest4","compatibleApps":["UE_4.27"],"platform":["Windows"],"dateAdded":"2020-01-01T00:00:00.000Z"},
+                       {"id":"r2","appId":"Forest5","compatibleApps":["UE_5.0","UE_5.10","UE_5.9"],"dateAdded":"2022-01-01T00:00:00.000Z"},
+                       {"id":"r3","appId":null}],"lastModifiedDate":"2023-01-01T00:00:00.000Z","developer":"Ann"}}"#
+    let .Some(i) = parse_catalog(body, "id1")? else { fail std.Malformed { at: 0 } }
+    assert i.kind is .Asset
+    assert i.image == "t"
+    assert i.description == "Tall & green\n• One"
+    assert i.releases.len() == 2
+    assert i.releases[0].id == "Forest5"
+    assert i.released() == "2022-01-01T00:00:00.000Z"
+    assert i.engines() == ["5.10", "5.9", "5.0", "4.27"]
+    assert i.release_for("4.27") is .Some(r) && r.id == "Forest4"
+    assert i.release_for("4.0") is .None
+    assert parse_catalog("{}", "id1")? is .None
+}
+
+test "owned assets are grouped by catalog item" {
+    let owned = parse_owned(r#"[{"appName":"A1","buildVersion":"1","catalogItemId":"x","namespace":"ue"},{"appName":"A2","buildVersion":"2","catalogItemId":"x","namespace":"ue"},{"appName":"B"}]"#)?
+    assert owned.len() == 2
+    assert stamps(owned).get("x")? == "A1=1;A2=2;"
+}
+
+test "Fab library page with nulls" {
+    let p = parse_fab_library(r#"{"cursors":{"next":null},"results":[{"assetId":"f1","assetNamespace":"ns","title":"Tool","description":"d","distributionMethod":"ENGINE_PLUGIN",
+        "categories":null,"images":[{"width":"1920","url":"big"},{"width":"640","url":"mid"},{"width":"100","url":"small"}],
+        "projectVersions":[{"artifactId":"a1","engineVersions":["UE_5.3","UE_5.4"],"targetPlatforms":["Windows"],"buildVersions":null}]}]}"#)?
+    assert p.next is .None
+    assert p.items[0].kind is .Plugin
+    assert p.items[0].image == "mid"
+    assert p.items[0].releases[0].engines == ["5.3", "5.4"]
+}
+
+test "Fab listings and prices" {
+    let p = parse_listings(r#"{"cursors":{"next":"c="},"count":7,"results":[
+        {"uid":"1","title":"A","isFree":true,"user":{"sellerName":"S"},"category":{"name":"Icons"},"thumbnails":[{"mediaUrl":"m","images":[{"url":"i","width":320}]}]},
+        {"uid":"2","title":"B","startingPrice":{"price":1.99}},
+        {"uid":"3","title":"C","startingPrice":{"price":20.0,"discountedPrice":5.05,"currencyCode":"EUR"}},
+        {"uid":"4","title":"D"}]}"#)?
+    assert p.next == .Some("c=")
+    assert p.items[0].image == "i"
+    assert [i.price.clone() for i in p.items] == ["Free", "$$1.99", "5.05 EUR", "See Fab"]
+}
+
+test "filter and sort" {
+    let items: Vec<Item> = [item("beta", ["plugins"], "2022"), item("Alpha", ["assets/props"], "2021"), item("gamma", ["assets", "assets/props"], "2023")]
+    assert select(items, Filter {}, |_i, _s| false) == [1, 0, 2]
+    assert select(items, Filter { descending: true }, |_i, _s| false) == [2, 0, 1]
+    assert select(items, Filter { sort: .Updated }, |_i, _s| false) == [1, 0, 2]
+    assert select(items, Filter { search: " ALP " }, |_i, _s| false) == [1]
+    assert select(items, Filter { category: "assets&!downloaded" }, |i, _s| i.title == "gamma") == [1]
+    assert select(items, Filter { category: "favorites|plugins" }, |i, s| s == "favorites" && i.title == "Alpha") == [1, 0]
+}
+
+test "descriptions with broken HTML" {
+    assert plain_text("a<b") == "a"
+    assert plain_text("a <b>c</b><br/>d") == "a c\nd"
+    assert plain_text("&amp;lt;") == "&lt;"
+}

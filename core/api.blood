@@ -1,0 +1,371 @@
+/// Requests to Epic, Fab, unrealengine.com and GitHub's container registry.
+namespace eam.api
+
+const ACCOUNT: str = "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth"
+const LAUNCHER: str = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets"
+const CATALOG: str = "https://catalog-public-service-prod06.ol.epicgames.com/catalog/api/shared"
+const FAB: str = "https://www.fab.com"
+const UNREAL: str = "https://www.unrealengine.com"
+const REGISTRY: str = "https://ghcr.io"
+const IMAGE: str = "epicgames/unreal-engine"
+/// Epic answers its own launcher, so requests name it, as the original program's do.
+const AGENT: str = "UELauncher/17.0.1-37584233+++Portal+Release-Live Windows/10.0.19043.1.0.64bit"
+/// The launcher sends one such id for as long as it runs; Epic only wants it present.
+const CORRELATION: str = "UE4-c176f7154c2cda1061cc43ab52598e2b-93AFB486488A22FDF70486BD1D883628-BFCD88F649E997BA203FF69F07CE578C"
+/// The largest answer kept in memory. A library of thousands of items stays far below.
+const MAX_BODY: u64 = 256 * 1024 * 1024
+
+/// Why a request came to nothing.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// No answer arrived.
+    Offline { detail: str }
+    /// The server said no.
+    Refused { status: u16, detail: str }
+    /// The server answered something this program doesn't understand.
+    Odd { what: str }
+}
+
+/// A sentence for the user.
+pub fn Trouble.message(t: Trouble) -> str {
+    match t {
+        .Offline { detail } => "Couldn't reach the server: $detail"
+        .Refused { status, detail } => if detail.is_empty() { "The server refused (status $status)" } else { "The server refused: $detail" }
+        .Odd { what } => "The server sent something unexpected: $what"
+    }
+}
+
+// ---- Plumbing -------------------------------------------------------------------------------
+
+/// `s` as one piece of a URL: every byte but letters, digits, `-`, `.` and `_` is escaped.
+pub fn escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8
+        if plain { out.push(s[i..i + 1]) } else { out.push("%"); out.push(std.enc.hex_str_in([b], .Upper)) }
+    }
+    out
+}
+
+fn from_client(e: http.ClientError) -> Trouble {
+    match e {
+        .Request { kind, .. } => .Offline { detail: "$kind" }
+        .Response { status, body, kind, .. } => if kind is .Status { refused(status, body) } else { .Odd { what: "$kind" } }
+    }
+}
+
+/// Epic explains refusals in `errorMessage`, Fab in `detail`.
+fn refused(status: u16, body: [u8]) -> Trouble {
+    let v = std.json.Value.parse_bytes(body) ?? std.json.Value.Null
+    let said = eam.json.text(v, "errorMessage")
+    if said.is_empty() { said = eam.json.text(v, "detail") }
+    .Refused { status, detail: said }
+}
+
+/// Sends `r` with the launcher's headers and returns the body of a successful answer.
+fn send(move r: http.ClientRequest) -> Vec<u8> needs { http.Client } fails { Trouble } {
+    let q = move r
+    set(mut q, "User-Agent", AGENT)?
+    set(mut q, "X-Epic-Correlation-ID", CORRELATION)?
+    q.max_response_bytes = MAX_BODY
+    let a = try { http.Client.execute(q)? } catch { e => fail from_client(e) }
+    if a.is_ok() { a.body } else { fail refused(a.status, a.body) }
+}
+
+fn set(mut r: http.ClientRequest, name: str, value: str) fails { Trouble } {
+    r.headers.set(name, value) ?? fail Trouble.Odd { what: "a value for the $name header" }
+}
+
+fn text_of(move body: Vec<u8>) -> str fails { Trouble } {
+    std.text.from_utf8(body) ?? fail Trouble.Odd { what: "text that is not UTF-8" }
+}
+
+fn signed(move r: http.ClientRequest, token: str) -> http.ClientRequest fails { Trouble } {
+    let q = move r
+    set(mut q, "Authorization", "bearer $token")?
+    q
+}
+
+fn get(url: str, token: str) -> str needs { http.Client } fails { Trouble } {
+    let r = http.ClientRequest.get(url)
+    text_of(send(if token.is_empty() { r } else { signed(move r, token)? })?)?
+}
+
+/// Turns a JSON answer into a value of this program.
+fn read<T>(what: str, move parsed: Result<T, std.json.Bad>) -> T fails { Trouble } {
+    match move parsed {
+        .Ok(v) => v
+        .Err(_) => fail Trouble.Odd { what: what.clone() }
+    }
+}
+
+// ---- Signing in -----------------------------------------------------------------------------
+
+/// How a new session is asked for.
+pub enum Grant { Code { code: str }, Refresh { token: str } }
+
+pub fn sign_in(grant: Grant) -> eam.auth.Session needs { http.Client } fails { Trouble } {
+    let form = match grant {
+        .Code { code } => "grant_type=authorization_code&token_type=eg1&code=${escape(code)}"
+        .Refresh { token } => "grant_type=refresh_token&token_type=eg1&refresh_token=${escape(token)}"
+    }
+    let r = http.ClientRequest.post("$ACCOUNT/token").with_text_body(form)
+    let pair = std.enc.base64_str(std.bytes.of_str("${eam.auth.CLIENT_ID}:${eam.auth.CLIENT_SECRET}"), .Standard)
+    set(mut r, "Authorization", "Basic $pair")?
+    set(mut r, "Content-Type", "application/x-www-form-urlencoded")?
+    let body = text_of(send(move r)?)?
+    let s = read("sign-in answer", try eam.auth.parse_session(body))?
+    match move s {
+        .Some(session) => session
+        .None => fail Trouble.Odd { what: "a sign-in without a token" }
+    }
+}
+
+/// Asks whether Epic still accepts the session's access token.
+pub fn verify(s: eam.auth.Session) needs { http.Client } fails { Trouble } { let _ = get("$ACCOUNT/verify", s.access_token)? }
+
+/// Ends the session on Epic's side.
+pub fn sign_out(s: eam.auth.Session) needs { http.Client } fails { Trouble } {
+    let _ = send(signed(http.ClientRequest.delete("$ACCOUNT/sessions/kill/${escape(s.access_token)}"), s.access_token)?)?
+}
+
+// ---- The library ----------------------------------------------------------------------------
+
+pub fn owned(token: str) -> Vec<eam.library.Owned> needs { http.Client } fails { Trouble } {
+    let body = get("$LAUNCHER/Windows?label=Live", token)?
+    read("asset list", try eam.library.parse_owned(body))?
+}
+
+/// Looks up many catalog entries at once. An entry that can't be read is left out.
+pub fn catalog_items(token: str, wanted: Vec<eam.library.Owned>) -> Vec<eam.library.Item> needs { http.Client } fails { Trouble } {
+    let reqs: Vec<http.ClientRequest> = []
+    for w in wanted {
+        let r = signed(http.ClientRequest.get("$CATALOG/namespace/${escape(w.catalog)}/bulk/items?id=${escape(w.id)}&includeDLCDetails=true&includeMainGameDetails=true&country=us&locale=lc"), token)?
+        set(mut r, "User-Agent", AGENT)?
+        reqs.push(move r)
+    }
+    let out: Vec<eam.library.Item> = []
+    let answers = http.Client.execute_all(reqs, 16)
+    for i in 0..wanted.len() {
+        match answers[i] {
+            .Ok(a) => if a.is_ok() {
+                let found = eam.library.parse_catalog(std.text.from_utf8_slice(a.body) ?? "", wanted[i].id) ?? .None
+                if move found is .Some(item) { out.push(move item) }
+            } else if a.status == 401 {
+                fail refused(a.status, a.body)
+            }
+            .Err(e) => if i == 0 { fail from_client(e) }
+        }
+    }
+    out
+}
+
+pub fn fab_library(token: str, account: str, cursor: Option<str>) -> eam.library.Page needs { http.Client } fails { Trouble } {
+    let more = match cursor {
+        .Some(c) => "&cursor=${escape(c)}"
+        .None => ""
+    }
+    let body = get("$FAB/e/accounts/${escape(account)}/ue/library?count=100$more", token)?
+    read("Fab library", try eam.library.parse_fab_library(body))?
+}
+
+/// Where a release's chunks are, and its manifest.
+pub struct Source { pub manifest: Vec<u8>, pub bases: Vec<str> }
+
+/// Fetches the manifest of `release`, trying each place Epic names until one works.
+pub fn source(token: str, item: eam.library.Item, release: str) -> Source needs { http.Client } fails { Trouble } {
+    let found = match item.origin {
+        .Store => store_places(token, item, release)?
+        .Fab => fab_places(token, item, release)?
+    }
+    if found.is_empty() { fail Trouble.Odd { what: "a release without any files" } }
+    let bases: Vec<str> = []
+    for (_, base) in found { if !bases.contains(base) { bases.push(base.clone()) } }
+    let last = Trouble.Odd { what: "no manifest" }
+    for (url, _) in found {
+        match try send(http.ClientRequest.get(url)) {
+            .Ok(manifest) => return Source { manifest, bases }
+            .Err(t) => last = move t
+        }
+    }
+    fail last
+}
+
+/// Pairs of a manifest's address and the folder its chunks are in.
+fn store_places(token: str, item: eam.library.Item, release: str) -> Vec<(str, str)> needs { http.Client } fails { Trouble } {
+    let body = get("$LAUNCHER/v2/platform/Windows/namespace/${escape(item.catalog)}/catalogItem/${escape(item.id)}/app/${escape(release)}/label/Live", token)?
+    read("asset manifest", try parse_store_places(body))?
+}
+
+fn parse_store_places(body: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    for e in eam.json.list(std.json.Value.parse(body)?, "elements") {
+        for m in eam.json.list(e, "manifests") {
+            let uri = eam.json.text(m, "uri")
+            if !uri.starts_with("https://") { continue }
+            let query = ""
+            for q in eam.json.list(m, "queryParams") {
+                query.push(if query.is_empty() { "?" } else { "&" })
+                query.push("${eam.json.text(q, "name")}=${eam.json.text(q, "value")}")
+            }
+            out.push(("$uri$query", folder(uri)))
+        }
+    }
+    out
+}
+
+fn folder(url: str) -> str {
+    let cut: u64 = 0
+    for i in 0..url.len() { if url.byte(i) == 47u8 { cut = i } }
+    url[0..cut].clone()
+}
+
+fn fab_places(token: str, item: eam.library.Item, release: str) -> Vec<(str, str)> needs { http.Client } fails { Trouble } {
+    let ask = std.json.object()
+    ask.push("item_id", .Str { value: item.id.clone() })
+    ask.push("namespace", .Str { value: item.catalog.clone() })
+    ask.push("platform", .Str { value: "Windows" })
+    let r = http.ClientRequest.post("$FAB/e/artifacts/${escape(release)}/manifest").with_json_body(ask.finish().encode())
+    let body = text_of(send(signed(move r, token)?)?)?
+    read("Fab manifest", try parse_fab_places(body))?
+}
+
+fn parse_fab_places(body: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    for d in eam.json.list(std.json.Value.parse(body)?, "downloadInfo") {
+        let points = [eam.json.text(p, "manifestUrl") for p in eam.json.list(d, "distributionPoints")]
+        for base in eam.json.texts(d, "distributionPointBaseUrls") {
+            if !base.starts_with("https://") { continue }
+            for p in points { if p.starts_with(base) { out.push((p.clone(), base.clone())) } }
+        }
+    }
+    out
+}
+
+/// Fetches many addresses at once; each answer stands alone.
+pub fn fetch_all(urls: Vec<str>, at_once: u64) -> Vec<Result<Vec<u8>, Trouble>> needs { http.Client } {
+    let reqs = [http.ClientRequest.get(u).with_max_response_bytes(MAX_BODY / 8) for u in urls]
+    let out: Vec<Result<Vec<u8>, Trouble>> = []
+    for a in http.Client.execute_all(reqs, at_once) {
+        out.push(match a {
+            .Ok(r) => if r.is_ok() { .Ok(r.body) } else { .Err(refused(r.status, r.body)) }
+            .Err(e) => .Err(from_client(e))
+        })
+    }
+    out
+}
+
+/// Fetches one public file, such as a picture.
+pub fn fetch(url: str) -> Vec<u8> needs { http.Client } fails { Trouble } { send(http.ClientRequest.get(url))? }
+
+// ---- Fab's catalogue ------------------------------------------------------------------------
+
+/// What to look for on Fab.
+@derive(Eq, Show)
+pub struct Search { pub text: str = "", pub free: bool = false, pub discounted: bool = false, pub cursor: Option<str> = .None }
+
+fn search_url(s: Search) -> str {
+    let url = "$FAB/i/listings/search?channels=unreal-engine&count=40"
+    // Newest first when browsing; a search keeps Fab's own order, which puts the best match first.
+    if s.text.is_empty() { url.push("&sort_by=-createdAt") } else { url.push("&q=${escape(s.text)}") }
+    if s.free { url.push("&is_free=1") }
+    if s.discounted { url.push("&min_discount_percentage=1") }
+    if s.cursor is .Some(c) { url.push("&cursor=${escape(c)}") }
+    url
+}
+
+pub fn search(s: Search) -> eam.library.ListingPage needs { http.Client } fails { Trouble } {
+    let body = get(search_url(s), "")?
+    read("Fab search", try eam.library.parse_listings(body))?
+}
+
+/// The full description of a Fab listing.
+pub fn listing_text(uid: str) -> str needs { http.Client } fails { Trouble } {
+    let body = get("$FAB/i/listings/${escape(uid)}", "")?
+    let v = read("Fab listing", try std.json.Value.parse(body))?
+    eam.library.plain_text(eam.json.text(v, "description"))
+}
+
+/// Adds a free listing to the user's library.
+pub fn claim(token: str, uid: str) needs { http.Client } fails { Trouble } {
+    let _ = send(signed(http.ClientRequest.post("$FAB/i/listings/${escape(uid)}/add-to-library"), token)?)?
+}
+
+// ---- Engines from Epic ----------------------------------------------------------------------
+
+/// Lists the Linux engines Epic offers. unrealengine.com knows users by cookies, so this trades
+/// the token for them first; the caller provides a client that keeps cookies.
+pub fn engine_offers(token: str) -> Vec<eam.engine.Offer> needs { http.Client } fails { Trouble } {
+    let code_body = get("$ACCOUNT/exchange", token)?
+    let code = eam.json.text(read("exchange code", try std.json.Value.parse(code_body))?, "code")
+    let first = http.Client.execute(http.ClientRequest.get("https://www.epicgames.com/id/api/reputation")) ?? fail Trouble.Offline { detail: "www.epicgames.com didn't answer" }
+    let .Some(xsrf) = cookie(first.headers.get_all("Set-Cookie"), "XSRF-TOKEN") else { fail Trouble.Odd { what: "no XSRF cookie" } }
+    let ask = std.json.object()
+    ask.push("exchangeCode", .Str { value: code })
+    let r = http.ClientRequest.post("https://www.epicgames.com/id/api/exchange").with_json_body(ask.finish().encode())
+    set(mut r, "X-XSRF-TOKEN", xsrf)?
+    let _ = send(move r)?
+    let sid_body = get("https://www.epicgames.com/id/api/redirect", "")?
+    let sid = eam.json.text(read("web session", try std.json.Value.parse(sid_body))?, "sid")
+    if sid.is_empty() { fail Trouble.Odd { what: "no web session" } }
+    let _ = get("$UNREAL/id/api/set-sid?sid=${escape(sid)}", "")?
+    let _ = get("$UNREAL/api/cosmos/auth", "")?
+    let eula_body = get("$UNREAL/api/cosmos/eula/accept?eulaId=unreal_engine2&locale=en", "")?
+    let eula = read("licence check", try std.json.Value.parse(eula_body))?
+    if !eam.json.flag(eula, "accepted") { fail Trouble.Refused { status: 403, detail: "accept the Unreal Engine licence at https://www.unrealengine.com/eula/unreal first" } }
+    let body = get("$UNREAL/api/blobs/linux", "")?
+    read("engine list", try eam.engine.parse_offers(body))?
+}
+
+/// The value of cookie `name` in `Set-Cookie` lines.
+fn cookie(lines: Vec<str>, name: str) -> Option<str> {
+    for l in lines {
+        let pair = l.split(";")[0].trim().clone()
+        if pair.starts_with("$name=") { return .Some(pair[name.len() + 1..].clone()) }
+    }
+    .None
+}
+
+// ---- Engines from GitHub's registry ---------------------------------------------------------
+
+/// Trades a GitHub user name and access token for a pass that can read Epic's images.
+pub fn registry_pass(user: str, token: str) -> str needs { http.Client } fails { Trouble } {
+    let r = http.ClientRequest.get("$REGISTRY/token?service=ghcr.io&scope=repository:$IMAGE:pull")
+    let pair = std.enc.base64_str(std.bytes.of_str("$user:$token"), .Standard)
+    set(mut r, "Authorization", "Basic $pair")?
+    let body = text_of(send(move r)?)?
+    eam.json.text(read("registry pass", try std.json.Value.parse(body))?, "token")
+}
+
+/// The image tags that hold a ready-built engine, newest first.
+pub fn registry_tags(pass: str) -> Vec<str> needs { http.Client } fails { Trouble } {
+    let body = get("$REGISTRY/v2/$IMAGE/tags/list?n=1000", pass)?
+    let tags = eam.json.texts(read("tag list", try std.json.Value.parse(body))?, "tags")
+    let out = [t.clone() for t in tags if !tag_version(t).is_empty()]
+    out.sort_by { a, b => eam.version.compare(tag_version(b), tag_version(a)) }
+    out
+}
+
+/// The engine version in a tag such as `dev-5.3.2` or `dev-slim-5.3.2`, or nothing.
+pub fn tag_version(tag: str) -> str {
+    let rest = if tag.starts_with("dev-slim-") { tag[9..].clone() } else if tag.starts_with("dev-") { tag[4..].clone() } else { return "" }
+    let parts = rest.split(".")
+    if parts.len() != 3 { return "" }
+    for p in parts { let _ = std.num.parse_u64(p) ?? return "" }
+    rest
+}
+
+/// One layer of an image: its address and size.
+@derive(Eq, Show)
+pub struct Layer { pub digest: str, pub size: u64 }
+
+pub fn Layer.url(l: Layer) -> str { "$REGISTRY/v2/$IMAGE/blobs/${l.digest}" }
+
+pub fn registry_layers(pass: str, tag: str) -> Vec<Layer> needs { http.Client } fails { Trouble } {
+    let r = signed(http.ClientRequest.get("$REGISTRY/v2/$IMAGE/manifests/${escape(tag)}"), pass)?
+    set(mut r, "Accept", "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json")?
+    let body = text_of(send(move r)?)?
+    let v = read("image manifest", try std.json.Value.parse(body))?
+    [Layer { digest: eam.json.text(l, "digest"), size: eam.json.number(l, "size") } for l in eam.json.list(v, "layers")]
+}

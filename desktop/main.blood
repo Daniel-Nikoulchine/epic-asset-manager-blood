@@ -1,0 +1,144 @@
+/// Epic Asset Manager: the window's loop, with the workers beside it.
+namespace eam.desktop
+
+/// Workers for everything but downloads, so a click answers while downloads run.
+const WORKERS: u64 = 6
+/// Pictures kept on the graphics card. The one loaded longest ago makes room for a new one.
+const PICTURES: u64 = 300
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, ui.WindowHost } {
+        let places = eam.settings.places()
+        let state = State.start(eam.settings.load(places))
+        for a in std.os.args() { let name = link_name(a); if !name.is_empty() { state.link = name } }
+        run(mut state, places)
+    }
+}
+
+fn run(mut state: State, places: eam.settings.Places) -> u8 needs { Outside, std.tasks.Tasks, ui.WindowHost, std.sys.Stdio } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let loads = std.sync.Channel.unbounded<Job>()
+    let events = std.sync.Channel.unbounded<Event>()
+    let board = std.sync.Shared.new_mutex(Board { settings: state.settings.clone() })
+    let code = scope {
+        let hands = fork { crew(WORKERS, jobs, events, places, board) }
+        let loaders = fork { crew(AT_ONCE, loads, events, places, board) }
+        let code = window(mut state, places, jobs, loads, events, board)
+        // What is on disk is whole at any moment, so a running download needs no farewell;
+        // the next start picks it up where it was.
+        std.sys.Process.exit(code)
+        jobs.close()
+        loads.close()
+        hands.join_ok()
+        loaders.join_ok()
+        code
+    }
+    jobs.release()
+    loads.release()
+    events.release()
+    std.sync.Shared.release_mutex(move board)
+    code
+}
+
+/// `n` workers that take jobs from the same queue until it closes.
+fn crew(n: u64, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, places: eam.settings.Places, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Outside, std.tasks.Tasks } {
+    if n == 0 { return }
+    scope {
+        let one = fork { serve(jobs, events, places, board) }
+        crew(n - 1, jobs, events, places, board)
+        one.join_ok()
+    }
+}
+
+fn serve(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, places: eam.settings.Places, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Outside } {
+    loop {
+        let job = jobs.recv() ?? return
+        work(move job, places, board) { move e => let _ = events.send(move e) }
+    }
+}
+
+fn window(mut state: State, places: eam.settings.Places, jobs: std.sync.Channel<Job>, loads: std.sync.Channel<Job>, events: std.sync.Channel<Event>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost }
+{
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    let round: u64 = 0
+    let next_renewal = std.sys.Clock.wall().ns
+    while r.next(mut state, shell, { id, s, mut v => let _ = id; draw(s, mut v) }, on) {
+        if r.has_open_error(0u8) {
+            std.sys.Stdio.eprintln("The window can't be opened. This program needs Wayland and a working Vulkan driver.")
+            return 2u8
+        }
+        state.now_ns = r.now_ns()
+        round += 1
+        // A bounded number per turn keeps the window answering while a library floods in.
+        for _ in 0..64 {
+            let .Ok(e) = move events.try_recv() else { break }
+            match move e {
+                .Picture { url, w, h, rgba } => show_picture(mut r, mut state, url, w, h, rgba, round)
+                other => { let _ = r.send(mut state, 0u8, .From { event: move other }, on) }
+            }
+        }
+
+        let wall = std.sys.Clock.wall().ns
+        if wall >= next_renewal {
+            next_renewal = wall + 60_000_000_000
+            if state.session is .Some(s) && !(s.next_step(wall / 1_000_000_000) is .Verify) { state.job(.Renew) }
+        }
+        if state.unsaved {
+            state.unsaved = false
+            match try eam.settings.save(places, state.settings) {
+                .Ok(_) => {}
+                .Err(e) => state.note("The settings can't be saved: $e", true)
+            }
+        }
+        std.sync.Shared.with_mutex(board) { mut b =>
+            b.settings = state.settings.clone()
+            b.session = state.session.clone()
+            b.orders = state.orders.clone()
+        }
+        // Handed over only now, so the workers see the settings the jobs were made with.
+        let out = move state.outbox
+        state.outbox = []
+        for j in out {
+            let _ = if j is .Download { .. } { loads.send(j.clone()) } else { jobs.send(j.clone()) }
+        }
+    }
+    0u8
+}
+
+pub fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
+    let look = ui.app.WindowSpec.standard(1240.0, 800.0)
+    sh.window_with(0u8, "Epic Asset Manager", ui.app.WindowSpec { theme: tone(s), ..look })
+    sh.on_close(.Quit)
+    sh.on_change { i => .Resized { w: i.w, h: i.h } }
+    sh.on_quit(.Quit)
+    // Results are fetched often while something is under way, and hardly ever otherwise.
+    if s.busy > 0 { sh.every("pump", std.time.millis(50), .Tick) } else { sh.every("minute", std.time.seconds(30), .Minute) }
+}
+
+/// Puts a picture on the graphics card, in the place of the oldest one when it's full.
+fn show_picture(mut r: ui.app.Runner<u8, Msg>, mut s: State, url: str, w: u32, h: u32, rgba: Vec<u8>, round: u64) needs { ui.WindowHost } {
+    let old: Option<ui.ImageId> = .None
+    if s.pictures.len() >= PICTURES {
+        let needed = s.wanted()
+        let oldest = ""
+        let when = std.u64.MAX
+        for (key, p) in s.pictures.entries() { if p.used < when && !needed.contains(key) { oldest = key.clone(); when = p.used } }
+        if s.pictures.lookup(oldest) is .Some(p) {
+            old = .Some(p.id)
+            s.pictures.remove(oldest)
+            s.asked.remove(oldest)
+        }
+    }
+    let made = ui.ImageId.none()
+    let _ = r.with_window(0u8) { mut sh =>
+        made = match old {
+            .Some(id) => sh.replace_image(id, rgba.view_of(), w.to_u64(), h.to_u64())
+            .None => sh.upload_image(rgba.view_of(), w.to_u64(), h.to_u64())
+        }
+    }
+    if made.is_none() { return }
+    s.pictures.insert(url.clone(), Picture { id: made, w, h, used: round })
+    r.invalidate(0u8)
+}

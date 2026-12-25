@@ -1,0 +1,62 @@
+/// Draws one page with made-up data, for looking at the design without an account:
+/// `build/preview library --headless-render out.png --frames 16`.
+namespace eam.desktop.preview
+
+fn sample(page: str) -> eam.desktop.State {
+    let s = eam.desktop.State { settings: eam.settings.defaults(eam.settings.Places { home: "/home/me", config: "/tmp", cache: "/tmp" }) }
+    s.sign_in = .In
+    s.session = .Some(eam.auth.Session { account_id: "1", name: "Sample Person", access_token: "", access_until: 0 })
+    let titles: Vec<str> = ["Rocky Cliffs", "Medieval Village with Interiors and a Very Long Name Indeed", "Water Tools", "Sci-Fi Corridor", "Stylized Forest", "City Sample", "Dialogue Plugin", "Sound Pack One", "Space Shooter", "Old Harbour", "Desert Ruins", "Snowy Peaks"]
+    let items: Vec<eam.library.Item> = []
+    for i in 0..titles.len() {
+        items.push(eam.library.Item {
+            id: "item$i", catalog: "ue", title: titles[i].clone(), developer: "Studio $i", updated: "2025-03-0${i % 9 + 1}T10:00:00Z"
+            kind: if i == 5 { .Project } else if i == 6 { .Plugin } else { .Asset }
+            categories: ["assets/environments"]
+            description: "<p>A set of rocks, cliffs and ground materials.</p><p>Everything is ready for Nanite and Lumen, and comes with a small sample level that shows how the pieces fit together.</p>"
+            releases: [eam.library.Release { id: "rel${i}v2", title: "Version 2", engines: ["5.3", "5.4", "5.5"] }, eam.library.Release { id: "rel${i}v1", title: "Version 1", engines: ["4.27"] }]
+        })
+    }
+    s.projects = [
+        eam.project.Project { path: "/home/me/Documents/Unreal Projects/Island/Island.uproject", name: "Island", engine: "5.4", description: "A walk on an island" },
+        eam.project.Project { path: "/home/me/Documents/Unreal Projects/Racer/Racer.uproject", name: "Racer", engine: "4.27" },
+    ]
+    s.engines = [eam.engine.Engine { path: "/home/me/Documents/Unreal Engine/5.4.4", version: "5.4.4", branch: "UE5" }]
+    let _ = s.have.insert("rel0v2")
+    let deaf = ui.Cmds.new<eam.desktop.Msg>()
+    eam.desktop.on(mut s, .From { event: .Items { items } }, mut deaf)
+    let gb: u64 = 1_000_000_000
+    s.tasks = [
+        eam.desktop.Task { id: 1, work: .EpicEngine { version: "5.5.1" }, title: "Unreal Engine 5.5.1", stand: .Running, progress: eam.download.Progress { stage: .Fetching, done: 11 * gb, total: 27 * gb }, speed: 48_300_000 },
+        eam.desktop.Task { id: 2, work: .EpicEngine { version: "a" }, title: "City Sample", stand: .Paused, progress: eam.download.Progress { stage: .Fetching, done: 3 * gb, total: 90 * gb } },
+        eam.desktop.Task { id: 3, work: .EpicEngine { version: "b" }, title: "Water Tools", stand: .Failed { why: "The download broke off: timed out" } },
+    ]
+    match page {
+        "details" => s.open = .Some("item0")
+        "project" => { s.page = .Projects; s.project = .Some(s.projects[0].path.clone()) }
+        "engines" => s.page = .Engines
+        "downloads" => s.page = .Downloads
+        "settings" => s.page = .Settings
+        "light" => { s.settings.dark = false; s.open = .Some("item5") }
+        "signin" => { s.sign_in = .Out; s.session = .None }
+        "question" => s.question = .Some(.Delete { release: "rel0v2", title: "Rocky Cliffs" })
+        "menu" => { s.open = .Some("item0"); s.menu = "release" }
+        "note" => s.notes = [eam.desktop.Note { id: 1, text: "Rocky Cliffs is ready", bad: false }]
+        _ => {}
+    }
+    s.outbox = []
+    s.busy = 0
+    s
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { ui.WindowHost } {
+        let s = sample(if args.is_empty() { "" } else { args[0] })
+        let r = ui.app.Runner.open<u8, eam.desktop.Msg>()
+        defer r.close()
+        // Clicks do nothing, since a headless run makes some up.
+        while r.next(mut s, eam.desktop.shell, { id, s, mut v => let _ = id; eam.desktop.draw(s, mut v) }, { mut _s, move m, mut c => if m is .Quit { c.quit() } }) {}
+        0u8
+    }
+}

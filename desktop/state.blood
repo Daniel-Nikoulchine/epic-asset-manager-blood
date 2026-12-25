@@ -1,0 +1,676 @@
+/// Everything the window shows, and how it changes. Nothing here waits or touches the outside:
+/// work goes to `outbox`, and its results come back as `Msg.From`.
+namespace eam.desktop
+
+/// Downloads running at the same time.
+const AT_ONCE: u64 = 2
+/// Tiles on one page of the library.
+const PER_PAGE: u64 = 48
+
+@derive(Copy, Eq, Show)
+pub enum Page { Library, Fab, Engines, Projects, Downloads, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum SignIn { Unknown, Out, Busy, In }
+
+@derive(Eq, Show)
+pub enum Stand { Waiting, Running, Pausing, Paused, Cancelling, Done, Cancelled, Failed { why: str } }
+
+@derive(Eq, Show)
+pub struct Task {
+    pub id: u64
+    pub work: Work
+    pub title: str
+    pub stand: Stand = .Waiting
+    pub progress: eam.download.Progress = eam.download.Progress { stage: .Checking }
+    /// Bytes per second.
+    pub speed: u64 = 0
+    mark_ns: u64 = 0
+    mark_bytes: u64 = 0
+}
+
+pub fn Task.is_over(t: Task) -> bool { t.stand is .Done || t.stand is .Cancelled || t.stand is .Failed { .. } }
+
+/// Something that needs a second click.
+@derive(Eq, Show)
+pub enum Question {
+    Delete { release: str, title: str }
+    Claim { uid: str, title: str }
+}
+
+@derive(Copy)
+pub struct Picture { pub id: ui.ImageId, pub w: u32, pub h: u32, pub used: u64 = 0 }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Go { page: Page }
+    Quit
+    Tick
+    Minute
+    Resized { w: f32, h: f32 }
+    From { event: Event }
+    /// Opens or closes the dropdown `name`.
+    Menu { name: str }
+    Dismiss { note: u64 }
+    Ask { question: Question }
+    No
+    Yes
+    // Signing in
+    OpenLogin
+    Code { text: str }
+    SubmitCode
+    SignOut
+    // Library
+    Find { text: str }
+    PickKind { ix: u64 }
+    PickCategory { ix: u64 }
+    PickSort { ix: u64 }
+    Flip
+    OnlyDownloaded
+    OnlyFavorites
+    Reload
+    Turn { page: u64 }
+    Open { id: str }
+    CloseItem
+    Favorite { id: str }
+    PickRelease { ix: u64 }
+    PickTarget { ix: u64 }
+    Overwrite
+    Download
+    AddToProject
+    NewName { text: str }
+    CreateProject
+    OpenVault
+    // Fab
+    FabText { text: str }
+    FabFree
+    FabDiscounted
+    FabSearch
+    FabMore
+    FabOpen { uid: str }
+    FabClose
+    // Engines
+    AskOffers
+    AskTags
+    GetEngine { version: str }
+    GetDocker { tag: str }
+    Launch { engine: str, project: str }
+    Show { target: str }
+    // Projects
+    OpenProject { path: str }
+    CloseProject
+    PickEngine { ix: u64 }
+    OpenLog { path: str }
+    CloseLog
+    Rescan
+    // Downloads
+    Pause { task: u64 }
+    Resume { task: u64 }
+    Cancel { task: u64 }
+    ClearOver
+    // Settings
+    Dark
+    PickFolder { which: Folders }
+    RemoveFolder { which: Folders, ix: u64 }
+    FirstFolder { which: Folders, ix: u64 }
+    User { text: str }
+    Token { text: str }
+    SaveGitHub
+}
+
+pub struct Note { pub id: u64, pub text: str, pub bad: bool }
+
+pub struct State {
+    pub page: Page = .Library
+    pub width: f32 = 1240.0
+    pub height: f32 = 800.0
+    pub settings: eam.settings.Settings = eam.settings.Settings {}
+    pub menu: str = ""
+    pub question: Option<Question> = .None
+    pub notes: Vec<Note> = []
+
+    pub sign_in: SignIn = .Unknown
+    pub session: Option<eam.auth.Session> = .None
+    pub code: str = ""
+
+    pub items: Vec<eam.library.Item> = []
+    /// Positions in `items` that pass the filters, in order.
+    pub shown: Vec<u64> = []
+    pub loading: bool = false
+    pub loaded: u64 = 0
+    pub to_load: u64 = 0
+    pub search: str = ""
+    pub kind: u64 = 0
+    pub category: str = ""
+    /// Every category in the library, sorted.
+    pub categories: Vec<str> = []
+    pub only_downloaded: bool = false
+    pub only_favorites: bool = false
+    pub leaf: u64 = 0
+    pub open: Option<str> = .None
+    pub release: u64 = 0
+    pub target: Option<u64> = .None
+    pub overwrite: bool = false
+    pub new_name: str = ""
+
+    pub fab_text: str = ""
+    pub fab: eam.api.Search = eam.api.Search {}
+    pub fab_busy: bool = false
+    pub fab_seen: bool = false
+    pub fab_total: u64 = 0
+    pub listings: Vec<eam.library.Listing> = []
+    pub fab_next: Option<str> = .None
+    pub fab_open: Option<str> = .None
+    pub fab_about: str = ""
+
+    pub engines: Vec<eam.engine.Engine> = []
+    pub projects: Vec<eam.project.Project> = []
+    /// The releases that lie complete in a vault.
+    pub have: Set<str> = Set.new()
+    pub offers: Option<Vec<eam.engine.Offer>> = .None
+    pub offers_busy: bool = false
+    pub tags: Option<Vec<str>> = .None
+    pub tags_busy: bool = false
+    pub project: Option<str> = .None
+    pub logs: Vec<eam.project.Log> = []
+    pub log: Option<(str, str)> = .None
+
+    pub tasks: Vec<Task> = []
+    pub orders: Map<u64, eam.download.Order> = Map.new()
+    pub token: str = ""
+    /// The store page or Fab listing the program was started with.
+    pub link: str = ""
+
+    pub pictures: Map<str, Picture> = Map.new()
+    pub asked: Set<str> = Set.new()
+
+    /// Jobs for the workers, oldest first.
+    pub outbox: Vec<Job> = []
+    /// Jobs that haven't reported `Finished` yet.
+    pub busy: u64 = 0
+    pub now_ns: u64 = 0
+    /// Set when `settings` has to be written to disk.
+    pub unsaved: bool = false
+    last_id: u64 = 0
+}
+
+pub const KINDS: [str; 7] = ["Everything", "Assets", "Plugins", "Projects", "Games", "Engines", "Other"]
+pub const SORTS: [str; 3] = ["Name", "Updated", "Released"]
+
+/// What a fresh window asks for.
+pub fn State.start(move settings: eam.settings.Settings) -> State {
+    let s = State { settings: move settings }
+    s.job(.Resume)
+    s.job(.Scan)
+    s
+}
+
+pub fn State.job(mut s: State, move job: Job) {
+    s.busy += 1
+    s.outbox.push(move job)
+}
+
+fn State.next_id(mut s: State) -> u64 { s.last_id += 1; s.last_id }
+
+pub fn State.note(mut s: State, text: str, bad: bool) {
+    for n in s.notes { if n.text == text { return } }
+    let id = s.next_id()
+    s.notes.push(Note { id, text: text.clone(), bad })
+    if s.notes.len() > 4 { let _ = s.notes.remove(0) ?? return }
+}
+
+pub fn State.item(s: State) -> Option<eam.library.Item> {
+    let id = s.open ?? return .None
+    for i in s.items { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+
+pub fn State.current_project(s: State) -> Option<eam.project.Project> {
+    let path = s.project ?? return .None
+    for p in s.projects { if p.path == path { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn State.listing(s: State) -> Option<eam.library.Listing> {
+    let uid = s.fab_open ?? return .None
+    for l in s.listings { if l.uid == uid { return .Some(l.clone()) } }
+    .None
+}
+
+fn State.expression(s: State) -> str {
+    let parts: Vec<str> = []
+    if s.kind > 0 && s.kind < KINDS.len() { parts.push(if KINDS[s.kind] == "Other" { "Others" } else { KINDS[s.kind].clone() }) }
+    if s.only_downloaded { parts.push("downloaded") }
+    if s.only_favorites { parts.push("favorites") }
+    std.text.join(parts, "&")
+}
+
+fn State.refilter(mut s: State) {
+    let f = eam.library.Filter { search: s.search.clone(), category: s.expression(), sort: s.settings.sort, descending: s.settings.descending }
+    let have = s.have.clone()
+    let favorites = s.settings.favorites.clone()
+    s.shown = eam.library.select(s.items, f) { it, name =>
+        if name == "favorites" { return favorites.contains(it.id) }
+        for r in it.releases { if have.contains(r.id) { return true } }
+        false
+    }
+    // Compared whole rather than through the expression, since a name can hold a `&` itself.
+    if !s.category.is_empty() { s.shown = [i for i in s.shown if s.items[i].categories.contains(s.category)] }
+    let pages = s.leaves()
+    if s.leaf >= pages { s.leaf = pages - 1 }
+}
+
+/// Opens the item a `com.epicgames.launcher://` link names, once the library knows it.
+fn State.follow_link(mut s: State) {
+    if s.link.is_empty() { return }
+    for i in s.items {
+        let named = i.id == s.link
+        for r in i.releases { if r.id == s.link { named = true } }
+        if named {
+            s.page = .Library
+            s.open = .Some(i.id.clone())
+            s.link = ""
+            return
+        }
+    }
+}
+
+/// The name at the end of a link such as `com.epicgames.launcher://ue/marketplace/product/Name`.
+pub fn link_name(arg: str) -> str {
+    if !arg.starts_with("com.epicgames.launcher:") { return "" }
+    let from = arg.len()
+    while from > 0 && arg.byte(from - 1) != 47u8 { from -= 1 }
+    let to = from
+    while to < arg.len() && arg.byte(to) != 63u8 && arg.byte(to) != 35u8 { to += 1 }
+    arg[from..to].clone()
+}
+
+/// Pages in the library, at least one.
+pub fn State.leaves(s: State) -> u64 { if s.shown.is_empty() { 1 } else { (s.shown.len() + PER_PAGE - 1) / PER_PAGE } }
+
+/// The part of `shown` on the current page.
+pub fn State.on_leaf(s: State) -> Vec<u64> {
+    let from = s.leaf * PER_PAGE
+    if from >= s.shown.len() { return [] }
+    s.shown.slice(from, std.num.min(from + PER_PAGE, s.shown.len()))
+}
+
+/// The pictures the window needs now.
+fn State.wanted(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    match s.page {
+        .Library => {
+            for i in s.on_leaf() { out.push(s.items[i].image.clone()) }
+            if s.item() is .Some(i) { out.push(i.image.clone()) }
+        }
+        .Fab => for l in s.listings { out.push(l.image.clone()) }
+        .Projects => for p in s.projects { if p.thumbnail is .Some(t) { out.push(t.clone()) } }
+        _ => {}
+    }
+    out
+}
+
+/// Asks for the pictures that are missing.
+fn State.want_pictures(mut s: State) {
+    for url in s.wanted() {
+        if url.is_empty() || s.pictures.contains(url) || s.asked.contains(url) { continue }
+        let _ = s.asked.insert(url.clone())
+        s.job(.Picture { url: url.clone() })
+    }
+}
+
+fn State.start_downloads(mut s: State) {
+    let running: u64 = 0
+    for t in s.tasks { if t.stand is .Running || t.stand is .Pausing || t.stand is .Cancelling { running += 1 } }
+    for i in 0..s.tasks.len() {
+        if running >= AT_ONCE { return }
+        if !(s.tasks[i].stand is .Waiting) { continue }
+        s.tasks[i].stand = .Running
+        s.tasks[i].speed = 0
+        s.tasks[i].mark_ns = 0
+        let task = s.tasks[i].id
+        let work = s.tasks[i].work.clone()
+        s.orders.insert(task, .Go)
+        s.job(.Download { task, work })
+        running += 1
+    }
+}
+
+fn State.download(mut s: State, move work: Work, title: str) {
+    for t in s.tasks {
+        if !t.is_over() && t.work == work { return s.note("$title is already in the downloads", false) }
+    }
+    let id = s.next_id()
+    s.tasks.push(Task { id, work: move work, title: title.clone() })
+    s.start_downloads()
+    s.note("$title is in the downloads", false)
+}
+
+fn State.task_ix(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.tasks.len() { if s.tasks[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn folders(mut s: State, which: Folders) -> Vec<str> {
+    match which {
+        .Vaults => s.settings.vaults.clone()
+        .Engines => s.settings.engines.clone()
+        .Projects => s.settings.projects.clone()
+    }
+}
+
+fn set_folders(mut s: State, which: Folders, move dirs: Vec<str>) {
+    match which {
+        .Vaults => s.settings.vaults = move dirs
+        .Engines => s.settings.engines = move dirs
+        .Projects => s.settings.projects = move dirs
+    }
+    s.unsaved = true
+    s.job(.Scan)
+}
+
+fn State.search_fab(mut s: State) {
+    s.fab.text = s.fab_text.trim().clone()
+    s.fab.cursor = .None
+    s.fab_seen = true
+    s.fab_busy = true
+    s.fab_open = .None
+    s.job(.Search { search: s.fab.clone() })
+}
+
+/// Carries out one message.
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let keeps_menu = msg is .Menu { .. } || msg is .From { .. } || msg is .Tick || msg is .Minute || msg is .Resized { .. }
+    if !keeps_menu { s.menu = "" }
+    match move msg {
+        .Go { page } => {
+            s.page = page
+            if page is .Fab && !s.fab_seen { s.search_fab() }
+        }
+        .Quit => cmds.quit()
+        .Tick => {}
+        .Minute => {}
+        .Resized { w, h } => { s.width = w; s.height = h }
+        .From { event } => took(mut s, move event)
+        .Menu { name } => s.menu = if s.menu == name { "" } else { name.clone() }
+        .Dismiss { note } => s.notes.retain(|n| n.id != note)
+        .Ask { question } => s.question = .Some(move question)
+        .No => s.question = .None
+        .Yes => {
+            let q = s.question.clone()
+            s.question = .None
+            match q {
+                .Some(.Delete { release, .. }) => s.job(.Delete { release: release.clone() })
+                .Some(.Claim { uid, .. }) => s.job(.Claim { uid: uid.clone() })
+                .None => {}
+            }
+        }
+
+        .OpenLogin => s.job(.Show { target: eam.auth.LOGIN_URL.clone() })
+        .Code { text } => s.code = move text
+        .SubmitCode => match eam.auth.code_from_paste(s.code) {
+            .Some(code) => {
+                s.code = ""
+                s.sign_in = .Busy
+                s.job(.SignIn { code: code.clone() })
+            }
+            .None => s.note("That isn't an authorization code. Copy the whole page, or only the code.", true)
+        }
+        .SignOut => {
+            s.job(.SignOut)
+            s.session = .None
+            s.sign_in = .Out
+            s.items = []
+            s.shown = []
+            s.categories = []
+            s.open = .None
+            s.offers = .None
+            s.loading = false
+        }
+
+        .Find { text } => { s.search = move text; s.leaf = 0; s.refilter() }
+        .PickKind { ix } => { s.kind = ix; s.leaf = 0; s.refilter() }
+        .PickCategory { ix } => {
+            s.category = if ix == 0 || ix > s.categories.len() { "" } else { s.categories[ix - 1].clone() }
+            s.leaf = 0
+            s.refilter()
+        }
+        .PickSort { ix } => {
+            s.settings.sort = match ix { 1 => .Updated, 2 => .Released, _ => .Name }
+            s.unsaved = true
+            s.refilter()
+        }
+        .Flip => { s.settings.descending = !s.settings.descending; s.unsaved = true; s.refilter() }
+        .OnlyDownloaded => { s.only_downloaded = !s.only_downloaded; s.leaf = 0; s.refilter() }
+        .OnlyFavorites => { s.only_favorites = !s.only_favorites; s.leaf = 0; s.refilter() }
+        .Reload => if s.sign_in is .In && !s.loading { s.loading = true; s.loaded = 0; s.to_load = 0; s.job(.Library) }
+        .Turn { page } => s.leaf = std.num.min(page, s.leaves() - 1)
+        .Open { id } => {
+            s.open = .Some(move id)
+            s.release = 0
+            s.target = .None
+            s.overwrite = false
+            s.new_name = ""
+        }
+        .CloseItem => s.open = .None
+        .Favorite { id } => {
+            if s.settings.favorites.contains(id) { s.settings.favorites.retain(|f| f != id) } else { s.settings.favorites.push(move id) }
+            s.unsaved = true
+            s.refilter()
+        }
+        .PickRelease { ix } => s.release = ix
+        .PickTarget { ix } => s.target = .Some(ix)
+        .Overwrite => s.overwrite = !s.overwrite
+        .Download => take(mut s, [])
+        .AddToProject => {
+            let ix = s.target ?? return s.note("Choose a project first", true)
+            if ix < s.projects.len() { take(mut s, [eam.download.Copy { dir: s.projects[ix].dir(), overwrite: s.overwrite }]) }
+        }
+        .NewName { text } => s.new_name = move text
+        .CreateProject => {
+            let name = s.new_name.trim().clone()
+            if !eam.project.is_valid_name(name) { return s.note("A project name has at most 20 letters, digits and underscores, and starts with a letter", true) }
+            if s.settings.projects.is_empty() { return s.note("Add a project folder in the settings first", true) }
+            let dir = std.path.join(s.settings.projects[0], name)
+            for p in s.projects { if p.dir() == dir { return s.note("There is already a project in $dir", true) } }
+            take(mut s, [eam.download.Copy { dir, overwrite: false }])
+        }
+        .OpenVault => {
+            let r = picked_release(s) ?? return
+            for v in s.settings.vaults { s.job(.Show { target: std.path.join(v, r.id) }); break }
+        }
+
+        .FabText { text } => s.fab_text = move text
+        .FabFree => { s.fab.free = !s.fab.free; s.search_fab() }
+        .FabDiscounted => { s.fab.discounted = !s.fab.discounted; s.search_fab() }
+        .FabSearch => s.search_fab()
+        .FabMore => if !s.fab_busy && s.fab_next is .Some(next) {
+            s.fab.cursor = .Some(next.clone())
+            s.fab_busy = true
+            s.job(.Search { search: s.fab.clone() })
+        }
+        .FabOpen { uid } => {
+            s.fab_open = .Some(uid.clone())
+            s.fab_about = ""
+            s.job(.Listing { uid })
+        }
+        .FabClose => s.fab_open = .None
+
+        .AskOffers => if !s.offers_busy { s.offers_busy = true; s.job(.Offers) }
+        .AskTags => if !s.tags_busy { s.tags_busy = true; s.job(.Tags) }
+        .GetEngine { version } => { let title = "Unreal Engine $version"; s.download(.EpicEngine { version }, title) }
+        .GetDocker { tag } => { let title = "Unreal Engine $tag (Docker)"; s.download(.DockerEngine { tag }, title) }
+        .Launch { engine, project } => {
+            if !project.is_empty() { s.settings.last_engine.insert(project.clone(), engine.clone()); s.unsaved = true }
+            s.job(.Launch { engine, project })
+            s.note("Starting the editor. The first start can take minutes.", false)
+        }
+        .Show { target } => s.job(.Show { target })
+
+        .OpenProject { path } => {
+            s.project = .Some(path.clone())
+            s.logs = []
+            s.log = .None
+            s.job(.Logs { dir: std.path.parent(path) ?? "" })
+        }
+        .CloseProject => { s.project = .None; s.log = .None }
+        .PickEngine { ix } => if s.project is .Some(path) && ix < s.engines.len() {
+            let association = s.engines[ix].association()
+            s.settings.last_engine.insert(path.clone(), s.engines[ix].path.clone())
+            s.unsaved = true
+            s.job(.SetEngine { project: path.clone(), association })
+        }
+        .OpenLog { path } => s.job(.ReadLog { path })
+        .CloseLog => s.log = .None
+        .Rescan => s.job(.Scan)
+
+        .Pause { task } => if s.task_ix(task) is .Some(i) {
+            if s.tasks[i].stand is .Waiting { s.tasks[i].stand = .Paused }
+            else if s.tasks[i].stand is .Running { s.tasks[i].stand = .Pausing; s.orders.insert(task, .Pause) }
+        }
+        .Resume { task } => if s.task_ix(task) is .Some(i) {
+            if s.tasks[i].stand is .Paused || s.tasks[i].stand is .Failed { .. } || s.tasks[i].stand is .Cancelled { s.tasks[i].stand = .Waiting; s.start_downloads() }
+        }
+        .Cancel { task } => if s.task_ix(task) is .Some(i) {
+            if s.tasks[i].stand is .Waiting { s.tasks[i].stand = .Cancelled }
+            else if s.tasks[i].stand is .Running || s.tasks[i].stand is .Pausing { s.tasks[i].stand = .Cancelling; s.orders.insert(task, .Cancel) }
+            else if s.tasks[i].stand is .Paused {
+                // The worker is the one that knows which files to remove.
+                s.tasks[i].stand = .Cancelling
+                s.orders.insert(task, .Cancel)
+                s.job(.Download { task, work: s.tasks[i].work.clone() })
+            }
+        }
+        .ClearOver => s.tasks.retain(|t| !t.is_over())
+
+        .Dark => { s.settings.dark = !s.settings.dark; s.unsaved = true }
+        .PickFolder { which } => s.job(.Pick { which })
+        .RemoveFolder { which, ix } => {
+            let dirs = folders(mut s, which)
+            if ix < dirs.len() { let _ = dirs.remove(ix) ?? return; set_folders(mut s, which, move dirs) }
+        }
+        .FirstFolder { which, ix } => {
+            let dirs = folders(mut s, which)
+            if ix < dirs.len() { let d = dirs.remove(ix) ?? return; dirs.insert(0, d) ?? return; set_folders(mut s, which, move dirs) }
+        }
+        .User { text } => { s.settings.github_user = move text; s.unsaved = true }
+        .Token { text } => s.token = move text
+        .SaveGitHub => {
+            let user = s.settings.github_user.trim().clone()
+            let token = s.token.trim().clone()
+            if user.is_empty() || token.is_empty() { return s.note("Enter both the GitHub user name and the token", true) }
+            s.token = ""
+            s.tags = .None
+            s.job(.GitHub { user, token })
+        }
+    }
+    s.want_pictures()
+}
+
+/// The release chosen in the open item.
+pub fn picked_release(s: State) -> Option<eam.library.Release> {
+    let i = s.item() ?? return .None
+    if s.release < i.releases.len() { .Some(i.releases[s.release].clone()) } else { .None }
+}
+
+fn take(mut s: State, move copies: Vec<eam.download.Copy>) {
+    let item = s.item() ?? return
+    let r = picked_release(s) ?? return s.note("${item.title} has nothing to download", true)
+    let title = item.title.clone()
+    // The list only needs what finds the download again, not every description.
+    s.download(.Release { item: eam.library.Item { description: "", ..item }, release: r.id.clone(), copies: move copies }, title)
+}
+
+fn took(mut s: State, move event: Event) {
+    match move event {
+        .SignedIn { session } => {
+            let is_new = !(s.sign_in is .In)
+            s.session = .Some(move session)
+            s.sign_in = .In
+            if is_new { s.loading = true; s.job(.Library) }
+        }
+        .SignedOut { why } => {
+            s.sign_in = .Out
+            s.session = .None
+            s.loading = false
+            if !why.is_empty() { s.note(why, true) }
+        }
+        .Items { items } => if s.sign_in is .In {
+            let all: Set<str> = Set.new()
+            for i in items { for c in i.categories { let _ = all.insert(c.clone()) } }
+            s.categories = [c.clone() for c in all.items_view()]
+            s.categories.sort()
+            s.items = move items
+            s.refilter()
+            s.follow_link()
+        }
+        .Loading { done, total } => { s.loaded = done; s.to_load = total }
+        .Loaded => s.loading = false
+        .Listings { page, more } => {
+            s.fab_busy = false
+            if !more { s.listings = [] }
+            for l in page.items { s.listings.push(l.clone()) }
+            s.fab_next = page.next.clone()
+            s.fab_total = page.total
+        }
+        .Listing { uid, text } => if s.fab_open == .Some(uid) { s.fab_about = move text }
+        .Claimed { uid: _ } => {
+            s.note("It's in your library now", false)
+            if s.sign_in is .In && !s.loading { s.loading = true; s.job(.Library) }
+        }
+        .Local { engines, projects, have } => {
+            s.engines = move engines
+            s.projects = move projects
+            s.have = Set.new()
+            for h in have { let _ = s.have.insert(h.clone()) }
+            if s.target is .Some(ix) && ix >= s.projects.len() { s.target = .None }
+            s.refilter()
+        }
+        .Logs { dir, logs } => if s.current_project() is .Some(p) && p.dir() == dir { s.logs = move logs }
+        .LogText { path, text } => s.log = .Some((move path, move text))
+        .Offers { offers } => { s.offers_busy = false; s.offers = .Some(move offers) }
+        .Tags { tags } => { s.tags_busy = false; s.tags = .Some(move tags) }
+        .Picked { which, path } => {
+            let dirs = folders(mut s, which)
+            if !dirs.contains(path) { dirs.push(move path); set_folders(mut s, which, move dirs) }
+        }
+        .Picture { .. } => {}
+        .Note { text, bad } => {
+            // The job that failed can't say which page waits for it.
+            if bad { s.fab_busy = false; s.offers_busy = false; s.tags_busy = false }
+            if bad && s.sign_in is .Busy { s.sign_in = .Out }
+            if bad && s.sign_in is .Unknown { s.sign_in = .Out }
+            s.note(text, bad)
+        }
+        .Progress { task, progress } => if s.task_ix(task) is .Some(i) {
+            let now = s.now_ns
+            let bytes = std.num.max(progress.fetched, 0)
+            if s.tasks[i].mark_ns == 0 || progress.fetched < s.tasks[i].mark_bytes {
+                s.tasks[i].mark_ns = now
+                s.tasks[i].mark_bytes = bytes
+            } else if now > s.tasks[i].mark_ns + 1_000_000_000 {
+                let ms = (now - s.tasks[i].mark_ns) / 1_000_000
+                s.tasks[i].speed = (bytes - s.tasks[i].mark_bytes) * 1000 / ms
+                s.tasks[i].mark_ns = now
+                s.tasks[i].mark_bytes = bytes
+            }
+            s.tasks[i].progress = progress
+        }
+        .Ended { task, end } => if s.task_ix(task) is .Some(i) {
+            s.orders.remove(task)
+            s.tasks[i].speed = 0
+            s.tasks[i].stand = match end { .Done => .Done, .Paused => .Paused, .Cancelled => .Cancelled }
+            if end is .Done { let text = "${s.tasks[i].title} is ready"; s.note(text, false) }
+            s.start_downloads()
+        }
+        .Broke { task, why } => if s.task_ix(task) is .Some(i) {
+            s.orders.remove(task)
+            s.tasks[i].speed = 0
+            let text = "${s.tasks[i].title}: $why"
+            s.tasks[i].stand = .Failed { why: move why }
+            s.note(text, true)
+            s.start_downloads()
+        }
+        .Finished => if s.busy > 0 { s.busy -= 1 }
+    }
+}

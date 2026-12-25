@@ -1,0 +1,75 @@
+/// What the window asks of the workers, and what they answer.
+namespace eam.desktop
+
+/// Something to download.
+@derive(Eq, Show)
+pub enum Work {
+    Release { item: eam.library.Item, release: str, copies: Vec<eam.download.Copy> }
+    EpicEngine { version: str }
+    DockerEngine { tag: str }
+}
+
+/// Which list of folders in the settings is meant.
+@derive(Copy, Eq, Show)
+pub enum Folders { Vaults, Engines, Projects }
+
+@derive(Eq, Show)
+pub enum Job {
+    /// Uses or renews the saved session.
+    Resume
+    SignIn { code: str }
+    Renew
+    SignOut
+    Library
+    Picture { url: str }
+    Search { search: eam.api.Search }
+    Listing { uid: str }
+    Claim { uid: str }
+    /// Looks for engines, projects and downloaded releases on disk.
+    Scan
+    Logs { dir: str }
+    ReadLog { path: str }
+    Offers
+    Tags
+    GitHub { user: str, token: str }
+    Pick { which: Folders }
+    Show { target: str }
+    Launch { engine: str, project: str }
+    SetEngine { project: str, association: str }
+    /// Deletes a release from the vaults.
+    Delete { release: str }
+    Download { task: u64, work: Work }
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    SignedIn { session: eam.auth.Session }
+    SignedOut { why: str }
+    Items { items: Vec<eam.library.Item> }
+    Loading { done: u64, total: u64 }
+    Loaded
+    Listings { page: eam.library.ListingPage, more: bool }
+    Listing { uid: str, text: str }
+    Claimed { uid: str }
+    Local { engines: Vec<eam.engine.Engine>, projects: Vec<eam.project.Project>, have: Vec<str> }
+    Logs { dir: str, logs: Vec<eam.project.Log> }
+    LogText { path: str, text: str }
+    Offers { offers: Vec<eam.engine.Offer> }
+    Tags { tags: Vec<str> }
+    Picked { which: Folders, path: str }
+    /// A picture on its way to the graphics card; the main loop keeps this one for itself.
+    Picture { url: str, w: u32, h: u32, rgba: Vec<u8> }
+    Note { text: str, bad: bool }
+    Progress { task: u64, progress: eam.download.Progress }
+    Ended { task: u64, end: eam.download.End }
+    Broke { task: u64, why: str }
+    /// Sent last by every job.
+    Finished
+}
+
+/// What the workers read while they work. The window's side writes it.
+pub struct Board {
+    pub session: Option<eam.auth.Session> = .None
+    pub settings: eam.settings.Settings = eam.settings.Settings {}
+    pub orders: Map<u64, eam.download.Order> = Map.new()
+}

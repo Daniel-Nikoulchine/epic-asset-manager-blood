@@ -1,0 +1,661 @@
+/// How the window looks: a sidebar, one page beside it, and for some pages a panel with details.
+namespace eam.desktop
+
+const SIDEBAR: f32 = 196.0
+const PANEL: f32 = 400.0
+const PAD: f32 = 24.0
+
+fn tone(s: State) -> ui.tokens.Theme { if s.settings.dark { .Dark } else { .Light } }
+fn ink(s: State) -> ui.Theme { if s.settings.dark { ui.Theme.dark() } else { ui.Theme.light() } }
+
+/// `text` cut to about `max` bytes, at a character boundary.
+pub fn short(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while end > 0 && (text.byte(end) & 0xc0u8) == 0x80u8 { end -= 1 }
+    "${text[..end].trim()}…"
+}
+
+pub fn bytes_text(n: u64) -> str {
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB"]
+    let scale: u64 = 1
+    let u: u64 = 0
+    while n / scale >= 1000 && u + 1 < units.len() { scale *= 1000; u += 1 }
+    if u == 0 { return "$n B" }
+    let tenths = n / (scale / 10)
+    if tenths >= 1000 { "${tenths / 10} ${units[u]}" } else { "${tenths / 10}.${tenths % 10} ${units[u]}" }
+}
+
+fn text(mut v: ui.View<Msg>, key: str, t: str, size: f32, face: u8, color: ui.Color) {
+    v.text(key, t, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
+}
+
+fn quiet(mut v: ui.View<Msg>, s: State, key: str, t: str) { text(mut v, key, t, 13.0, ui.FACE_REGULAR, ink(s).muted) }
+
+fn action(mut v: ui.View<Msg>, s: State, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled }, tone(s), move msg)
+}
+
+fn entry(mut v: ui.View<Msg>, s: State, key: str, label: str, value: str, w: ui.Sizing, send: |move str| -> Msg) {
+    let c = ink(s)
+    let st = v.style(ui.Style { bg: .Some(c.surface), border_w: 1.0, border: .Some(c.border), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.text) })
+    v.field(key, label, value, ui.FieldSpec { w, style: st }, send)
+}
+
+/// A dropdown whose list scrolls, for lists of any length. `name` is its key and its `State.menu`.
+fn dropdown(s: State, mut v: ui.View<Msg>, name: str, hint: str, options: Vec<str>, chosen: Option<u64>, pick: |u64| -> Msg) {
+    let c = ink(s)
+    let open = s.menu == name
+    v.col(name, ui.Box { gap: 4.0 }) { mut v =>
+        ui.kit.select(mut v, "choice", hint, options, chosen, false, tone(s), .Menu { name: name.clone() }) { ix => pick(ix) }
+        if open && !options.is_empty() {
+            let st = v.style(ui.Style { bg: .Some(c.surface), border_w: 1.0, border: .Some(c.muted), radius: 6.0 })
+            v.scroll("list", ui.Box { style: st, h: .Fixed { pt: std.num.min(options.len().to_f32() * 28.0 + 10.0, 262.0) }, pad: ui.Insets.all(5.0) }) { mut v =>
+                for i in 0..options.len() {
+                    let row = v.style(ui.Style { radius: 4.0, hover_bg: .Some(c.border), bg: .Some(if chosen == .Some(i) { c.border } else { ui.Color.clear() }) })
+                    v.row_ix(i, ui.Box { style: row, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => text(mut v, "name", options[i], 13.0, ui.FACE_REGULAR, c.text) }
+                    v.on_click(pick(i))
+                }
+            }
+        }
+    }
+}
+
+/// The picture at `url` as large as fits into the box, or an empty box while it isn't there.
+fn picture(mut v: ui.View<Msg>, s: State, key: str, url: str, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(ink(s).border), clip_children: true, radius: 6.0 })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+        if s.pictures.lookup(url) is .Some(p) && p.w > 0 && p.h > 0 {
+            let k = std.num.min(w / p.w.to_f32(), h / p.h.to_f32())
+            v.image("image", ui.Size { w: p.w.to_f32() * k, h: p.h.to_f32() * k }, p.id)
+        }
+    }
+}
+
+/// Draws the whole window.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
+    v.stack("root", ui.Box { style: v.style(ui.Style { bg: .Some(c.bg), color: .Some(c.text) }), w: .Fill, h: .Fill }) { mut v =>
+        v.row("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            sidebar(s, mut v)
+            ui.kit.divider_v(mut v, "edge", tone(s))
+            v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                match s.page {
+                    .Library => if s.sign_in is .In { library(s, mut v) } else { sign_in(s, mut v) }
+                    .Fab => fab(s, mut v)
+                    .Engines => engines(s, mut v)
+                    .Projects => projects(s, mut v)
+                    .Downloads => downloads(s, mut v)
+                    .Settings => settings(s, mut v)
+                }
+            }
+        }
+        if !s.notes.is_empty() {
+            v.col("notes", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .End, justify: .End, pad: ui.Insets.all(20.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                for n in s.notes {
+                    ui.kit.toast(mut v, "note${n.id}", if n.bad { .Danger } else { .Info }, short(n.text, 110), "Close", tone(s), .Some(.Dismiss { note: n.id }))
+                }
+            }
+        }
+        if s.log is .Some(entry) { log_window(s, mut v, entry.0, entry.1) }
+        question(s, mut v)
+    }
+}
+
+fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(c.surface) }) }) { mut v =>
+        v.col("name", ui.Box { pad: ui.Insets.xy(10.0, 10.0), gap: 2.0 }) { mut v =>
+            text(mut v, "epic", "Epic Asset", 16.0, ui.FACE_BOLD, c.text)
+            text(mut v, "manager", "Manager", 16.0, ui.FACE_BOLD, c.accent)
+        }
+        let active: u64 = 0
+        for t in s.tasks { if !t.is_over() { active += 1 } }
+        place(s, mut v, "Library", .Library, s.shown.len())
+        place(s, mut v, "Fab", .Fab, 0)
+        place(s, mut v, "Engines", .Engines, s.engines.len())
+        place(s, mut v, "Projects", .Projects, s.projects.len())
+        place(s, mut v, "Downloads", .Downloads, active)
+        place(s, mut v, "Settings", .Settings, 0)
+        v.space()
+        v.col("account", ui.Box { pad: ui.Insets.xy(10.0, 6.0), gap: 6.0 }) { mut v =>
+            if s.session is .Some(who) {
+                quiet(mut v, s, "as", "Signed in as")
+                text(mut v, "who", short(who.name, 22), 13.0, ui.FACE_MEDIUM, c.text)
+            } else {
+                quiet(mut v, s, "out", if s.sign_in is .Out { "Not signed in" } else { "Signing in…" })
+            }
+        }
+    }
+}
+
+fn place(s: State, mut v: ui.View<Msg>, name: str, page: Page, count: u64) {
+    let c = ink(s)
+    let here = s.page == page
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(if here { c.accent.with_alpha(0.16) } else { ui.Color.clear() })
+        hover_bg: .Some(if here { c.accent.with_alpha(0.22) } else { c.border })
+        pressed_bg: .Some(c.border)
+    })
+    v.row(name, ui.Box { style: st, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        text(mut v, "label", name, 13.5, if here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if here { c.text } else { c.muted })
+        v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+        if count > 0 { text(mut v, "count", "$count", 12.0, ui.FACE_REGULAR, c.muted) }
+    }
+    v.on_click(.Go { page })
+}
+
+/// A page's heading row; `extra` fills its right end.
+fn heading(s: State, mut v: ui.View<Msg>, title: str, about: str, extra: |mut ui.View<Msg>| -> ()) {
+    v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            text(mut v, "title", title, 22.0, ui.FACE_BOLD, ink(s).text)
+            if !about.is_empty() { quiet(mut v, s, "about", about) }
+        }
+        extra(mut v)
+    }
+}
+
+fn card(s: State, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let c = ink(s)
+    let st = v.style(ui.Style { bg: .Some(c.surface), radius: 8.0, border_w: 1.0, border: .Some(c.border) })
+    v.col(key, ui.Box { style: st, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v => body(mut v) }
+}
+
+fn sign_in(s: State, mut v: ui.View<Msg>) {
+    v.col("signin", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed { pt: 460.0 }, gap: 14.0 }) { mut v =>
+            text(mut v, "title", "Sign in to Epic Games", 24.0, ui.FACE_BOLD, ink(s).text)
+            if s.sign_in is .Unknown || s.sign_in is .Busy {
+                v.row("wait", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 18.0, ink(s).accent)
+                    quiet(mut v, s, "text", "Talking to Epic…")
+                }
+                return
+            }
+            quiet(mut v, s, "one", "1.  Open the login page and sign in with your browser. Your password never reaches this program.")
+            action(mut v, s, "open", "Open the login page", .Secondary, false, .OpenLogin)
+            quiet(mut v, s, "two", "2.  The page then shows an authorizationCode. Paste it here, or paste the whole page.")
+            entry(mut v, s, "code", "Authorization code", s.code, .Fill) { move t => .Code { text: move t } }
+            ui.kit.button(mut v, "go", "Sign in", ui.kit.ButtonStyle { kind: .Primary, disabled: s.code.trim().is_empty(), fill: true }, tone(s), .SubmitCode)
+        }
+    }
+    if !s.code.is_empty() { v.key(.Enter, ui.Mods {}, .SubmitCode) }
+}
+
+// ---- Tiles ------------------------------------------------------------------------------------
+
+/// How many tiles fit beside each other, and how wide each is.
+pub fn tiles_across(width: f32, panel: bool) -> (u64, f32) {
+    let room = std.num.max(200.0f32, width - SIDEBAR - 1.0 - 2.0 * PAD - (if panel { PANEL } else { 0.0f32 }))
+    let n: u64 = 1
+    while (n + 1).to_f32() * 196.0 + n.to_f32() * 14.0 <= room { n += 1 }
+    (n, (room - (n - 1).to_f32() * 14.0) / n.to_f32())
+}
+
+fn tile(s: State, mut v: ui.View<Msg>, ix: u64, w: f32, chosen: bool, image: str, title: str, under: str, mark: str, move msg: Msg) {
+    let c = ink(s)
+    let st = v.style(ui.Style { bg: .Some(c.surface), hover_bg: .Some(c.border), radius: 8.0, border_w: 1.0, border: .Some(if chosen { c.accent } else { c.border }), clip_children: true })
+    v.col_ix(ix, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: (w - 16.0) * 0.5625 + 84.0 }, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+        picture(mut v, s, "picture", image, w - 16.0, (w - 16.0) * 0.5625)
+        // About 7 points a letter, two lines at most.
+        text(mut v, "title", short(title, ((w - 16.0) / 7.0 * 1.7).to_u64()), 13.0, ui.FACE_MEDIUM, c.text)
+        v.row("under", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            text(mut v, "by", short(under, ((w - 80.0) / 6.0).to_u64()), 12.0, ui.FACE_REGULAR, c.muted)
+            v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+            if !mark.is_empty() { text(mut v, "mark", mark, 12.0, ui.FACE_MEDIUM, c.accent) }
+        }
+    }
+    v.on_click(move msg)
+}
+
+fn library(s: State, mut v: ui.View<Msg>) {
+    let item = s.item()
+    v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(PAD) }) { mut v =>
+            let about = if s.loading {
+                if s.to_load > 0 { "Loading ${s.loaded} of ${s.to_load}…" } else { "Asking Epic what you own…" }
+            } else { "${s.shown.len()} of ${s.items.len()} items" }
+            heading(s, mut v, "Library", about) { mut v => action(mut v, s, "reload", "Reload", .Secondary, s.loading, .Reload) }
+            v.row("find", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                entry(mut v, s, "search", "Search by name or maker", s.search, .Fill) { move t => .Find { text: move t } }
+                v.col("kindbox", ui.Box { w: .Fixed { pt: 130.0 } }) { mut v =>
+                    ui.kit.select(mut v, "kind", "Everything", KINDS, .Some(s.kind), s.menu == "kind", tone(s), .Menu { name: "kind" }) { ix => .PickKind { ix } }
+                }
+                v.col("sortbox", ui.Box { w: .Fixed { pt: 120.0 } }) { mut v =>
+                    let at: u64 = match s.settings.sort { .Name => 0, .Updated => 1, .Released => 2 }
+                    ui.kit.select(mut v, "sort", "Name", SORTS, .Some(at), s.menu == "sort", tone(s), .Menu { name: "sort" }) { ix => .PickSort { ix } }
+                }
+                action(mut v, s, "flip", if s.settings.descending { "Z–A" } else { "A–Z" }, .Secondary, false, .Flip)
+            }
+            v.row("only", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.row("have", ui.Box { w: .Hug }) { mut v => ui.kit.checkbox(mut v, "box", "Downloaded", if s.only_downloaded { .Checked } else { .Unchecked }, .OnlyDownloaded, tone(s)) }
+                v.row("love", ui.Box { w: .Hug }) { mut v => ui.kit.checkbox(mut v, "box", "Favourites", if s.only_favorites { .Checked } else { .Unchecked }, .OnlyFavorites, tone(s)) }
+                v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+                if !s.categories.is_empty() {
+                    v.col("catbox", ui.Box { w: .Fixed { pt: 258.0 } }) { mut v =>
+                        let names: Vec<str> = ["All categories"]
+                        let at: u64 = 0
+                        for i in 0..s.categories.len() {
+                            names.push(short(s.categories[i], 36))
+                            if s.categories[i] == s.category { at = i + 1 }
+                        }
+                        dropdown(s, mut v, "category", "All categories", names, .Some(at)) { ix => .PickCategory { ix } }
+                    }
+                }
+            }
+            if s.shown.is_empty() {
+                let why = if s.items.is_empty() { if s.loading { "Your library is on its way." } else { "Nothing here yet. Claim something on Fab." } } else { "Nothing matches these filters." }
+                ui.kit.empty_state(mut v, "empty", "", if s.items.is_empty() { "No items" } else { "No match" }, why, "", tone(s), .None)
+            } else {
+                let (n, w) = tiles_across(s.width, item is .Some(_))
+                v.scroll("tiles", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    let leaf = s.on_leaf()
+                    let r: u64 = 0
+                    while r * n < leaf.len() {
+                        v.row_ix(r, ui.Box { gap: 14.0 }) { mut v =>
+                            for k in r * n..std.num.min(r * n + n, leaf.len()) {
+                                let it = s.items[leaf[k]].clone()
+                                let mark = if owns(s, it) { "On disk" } else if s.settings.favorites.contains(it.id) { "♥" } else { "" }
+                                tile(s, mut v, k, w, s.open == .Some(it.id.clone()), it.image, it.title, if it.developer.is_empty() { it.kind.label() } else { it.developer }, mark, .Open { id: it.id.clone() })
+                            }
+                        }
+                        r += 1
+                    }
+                }
+                if s.leaves() > 1 {
+                    v.row("leaves", ui.Box { gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                        action(mut v, s, "back", "Previous", .Secondary, s.leaf == 0, .Turn { page: std.u64.saturating_sub(s.leaf, 1) })
+                        quiet(mut v, s, "at", "Page ${s.leaf + 1} of ${s.leaves()}")
+                        action(mut v, s, "on", "Next", .Secondary, s.leaf + 1 >= s.leaves(), .Turn { page: s.leaf + 1 })
+                    }
+                }
+            }
+        }
+        if item is .Some(it) {
+            ui.kit.divider_v(mut v, "edge", tone(s))
+            details(s, mut v, it)
+        }
+    }
+}
+
+fn owns(s: State, it: eam.library.Item) -> bool {
+    for r in it.releases { if s.have.contains(r.id) { return true } }
+    false
+}
+
+fn panel(s: State, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(ink(s).surface) })
+    // The key makes a new item start at the top instead of where the last one was scrolled to.
+    v.scroll(key, ui.Box { style: st, w: .Fixed { pt: PANEL - 1.0 }, h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v => body(mut v) }
+}
+
+fn details(s: State, mut v: ui.View<Msg>, it: eam.library.Item) {
+    let c = ink(s)
+    panel(s, mut v, "about-${it.id}") { mut v =>
+        picture(mut v, s, "picture", it.image, PANEL - 37.0, (PANEL - 37.0) * 0.5625)
+        text(mut v, "title", it.title, 18.0, ui.FACE_BOLD, c.text)
+        quiet(mut v, s, "by", if it.developer.is_empty() { it.kind.label() } else { "${it.kind.label()} by ${it.developer}" })
+        v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+            action(mut v, s, "love", if s.settings.favorites.contains(it.id) { "♥  Favourite" } else { "♡  Favourite" }, .Secondary, false, .Favorite { id: it.id.clone() })
+            action(mut v, s, "close", "Close", .Ghost, false, .CloseItem)
+        }
+        if it.kind is .Game { quiet(mut v, s, "game", "Games are only listed here; use a launcher made for games to install them.") }
+        if it.releases.is_empty() {
+            quiet(mut v, s, "none", "Epic lists no download for this item.")
+        } else if !(it.kind is .Game) {
+            ui.kit.section_heading(mut v, "versions", "Version", tone(s))
+            let names: Vec<str> = []
+            for r in it.releases { names.push(short("${if r.title.is_empty() { r.id } else { r.title }}${if s.have.contains(r.id) { "  (on disk)" } else { "" }}", 46)) }
+            dropdown(s, mut v, "release", "Choose a version", names, .Some(s.release)) { ix => .PickRelease { ix } }
+            if picked_release(s) is .Some(r) { release(s, mut v, it, r) }
+        }
+        ui.kit.section_heading(mut v, "about", "About", tone(s))
+        if !it.updated.is_empty() { quiet(mut v, s, "updated", "Updated ${short_date(it.updated)}") }
+        let words = eam.library.plain_text(it.description)
+        text(mut v, "words", if words.is_empty() { "No description." } else { words }, 13.0, ui.FACE_REGULAR, c.text)
+    }
+}
+
+pub fn short_date(at: str) -> str { if at.len() >= 10 { at[..10].clone() } else { at.clone() } }
+
+fn release(s: State, mut v: ui.View<Msg>, it: eam.library.Item, r: eam.library.Release) {
+    let have = s.have.contains(r.id)
+    if !r.engines.is_empty() { quiet(mut v, s, "engines", "Works with Unreal Engine ${std.text.join(r.engines, ", ")}") }
+    if !r.note.is_empty() { quiet(mut v, s, "note", short(r.note, 400)) }
+    v.row("get", ui.Box { gap: 8.0 }) { mut v =>
+        if have {
+            action(mut v, s, "open", "Open folder", .Secondary, false, .OpenVault)
+            action(mut v, s, "delete", "Delete from disk", .Danger, false, .Ask { question: .Delete { release: r.id.clone(), title: it.title.clone() } })
+        } else {
+            action(mut v, s, "download", "Download to vault", .Primary, false, .Download)
+        }
+    }
+    if it.kind is .Project {
+        ui.kit.section_heading(mut v, "create", "Create a project", tone(s))
+        v.row("new", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            entry(mut v, s, "name", "Project name", s.new_name, .Fill) { move t => .NewName { text: move t } }
+            action(mut v, s, "make", "Create", .Primary, s.new_name.trim().is_empty(), .CreateProject)
+        }
+    } else if !s.projects.is_empty() && !(it.kind is .Engine) {
+        ui.kit.section_heading(mut v, "add", "Add to a project", tone(s))
+        let names = [short(p.name, 40) for p in s.projects]
+        dropdown(s, mut v, "target", "Choose a project", names, s.target) { ix => .PickTarget { ix } }
+        v.row("addrow", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            action(mut v, s, "addgo", "Add", .Primary, s.target is .None, .AddToProject)
+            ui.kit.checkbox(mut v, "over", "Replace files (keeps a .bak)", if s.overwrite { .Checked } else { .Unchecked }, .Overwrite, tone(s))
+        }
+    }
+}
+
+// ---- Fab --------------------------------------------------------------------------------------
+
+fn fab(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    v.key(.Enter, ui.Mods {}, .FabSearch)
+    v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(PAD) }) { mut v =>
+            heading(s, mut v, "Fab", if s.fab_total > 0 { "${s.listings.len()} of ${s.fab_total} listings for Unreal Engine" } else { "Epic's marketplace" }) { mut v =>
+                if s.fab_busy { ui.kit.spinner(mut v, "spin", 18.0, c.accent) }
+            }
+            v.row("find", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                entry(mut v, s, "search", "Search Fab", s.fab_text, .Fill) { move t => .FabText { text: move t } }
+                action(mut v, s, "go", "Search", .Primary, s.fab_busy, .FabSearch)
+                v.row("free", ui.Box { w: .Hug }) { mut v => ui.kit.checkbox(mut v, "box", "Free", if s.fab.free { .Checked } else { .Unchecked }, .FabFree, tone(s)) }
+                v.row("sale", ui.Box { w: .Hug }) { mut v => ui.kit.checkbox(mut v, "box", "On sale", if s.fab.discounted { .Checked } else { .Unchecked }, .FabDiscounted, tone(s)) }
+            }
+            if s.listings.is_empty() {
+                ui.kit.empty_state(mut v, "empty", "", if s.fab_busy { "Searching…" } else { "Nothing found" }, "", "", tone(s), .None)
+            } else {
+                let (n, w) = tiles_across(s.width, s.fab_open is .Some(_))
+                v.scroll("tiles", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    let r: u64 = 0
+                    while r * n < s.listings.len() {
+                        v.row_ix(r, ui.Box { gap: 14.0 }) { mut v =>
+                            for k in r * n..std.num.min(r * n + n, s.listings.len()) {
+                                let l = s.listings[k].clone()
+                                tile(s, mut v, k, w, s.fab_open == .Some(l.uid.clone()), l.image, l.title, l.seller, l.price, .FabOpen { uid: l.uid.clone() })
+                            }
+                        }
+                        r += 1
+                    }
+                    if s.fab_next is .Some(_) {
+                        v.row("more", ui.Box { justify: .Center }) { mut v => action(mut v, s, "more", if s.fab_busy { "Loading…" } else { "Show more" }, .Secondary, s.fab_busy, .FabMore) }
+                    }
+                }
+            }
+        }
+        if s.listing() is .Some(l) {
+            ui.kit.divider_v(mut v, "edge", tone(s))
+            panel(s, mut v, "listing-${l.uid}") { mut v =>
+                picture(mut v, s, "picture", l.image, PANEL - 37.0, (PANEL - 37.0) * 0.5625)
+                text(mut v, "title", l.title, 18.0, ui.FACE_BOLD, c.text)
+                quiet(mut v, s, "by", "${l.category} by ${l.seller}")
+                text(mut v, "price", l.price, 15.0, ui.FACE_SEMIBOLD, c.accent)
+                v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+                    if l.free && s.sign_in is .In { action(mut v, s, "claim", "Add to my library", .Primary, false, .Ask { question: .Claim { uid: l.uid.clone(), title: l.title.clone() } }) }
+                    action(mut v, s, "web", "Open on fab.com", .Secondary, false, .Show { target: "https://www.fab.com/listings/${l.uid}" })
+                    action(mut v, s, "close", "Close", .Ghost, false, .FabClose)
+                }
+                if l.free && !(s.sign_in is .In) { quiet(mut v, s, "sign", "Sign in to add it to your library.") }
+                text(mut v, "words", if s.fab_about.is_empty() { "Loading the description…" } else { eam.library.plain_text(s.fab_about) }, 13.0, ui.FACE_REGULAR, c.text)
+            }
+        }
+    }
+}
+
+// ---- Engines, projects, downloads -------------------------------------------------------------
+
+fn sheet(s: State, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let _ = s
+    v.scroll("sheet", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(PAD) }) { mut v => body(mut v) }
+}
+
+fn engines(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    sheet(s, mut v) { mut v =>
+        heading(s, mut v, "Engines", "Unreal Engine on this computer") { mut v => action(mut v, s, "scan", "Look again", .Secondary, false, .Rescan) }
+        if s.engines.is_empty() { quiet(mut v, s, "none", "No engine found. Download one below, or add the folder where yours is in the settings.") }
+        for i in 0..s.engines.len() {
+            let e = s.engines[i].clone()
+            card(s, mut v, "engine$i") { mut v =>
+                v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        text(mut v, "name", e.label(), 14.0, ui.FACE_SEMIBOLD, c.text)
+                        quiet(mut v, s, "path", e.path)
+                    }
+                    action(mut v, s, "folder", "Open folder", .Secondary, false, .Show { target: e.path.clone() })
+                    action(mut v, s, "start", "Launch", .Primary, false, .Launch { engine: e.path.clone(), project: "" })
+                }
+            }
+        }
+
+        ui.kit.section_heading(mut v, "epic", "Builds for Linux from Epic", tone(s))
+        if s.offers is .Some(offers) {
+            if offers.is_empty() { quiet(mut v, s, "nooffers", "Epic offers no builds to this account.") }
+            for i in 0..std.num.min(offers.len(), 40) {
+                let o = offers[i].clone()
+                v.row("offer$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("name", "${o.version}   ${bytes_text(o.size)}   ${short_date(o.created)}", .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.text) }))
+                    action(mut v, s, "get", "Download", .Secondary, false, .GetEngine { version: o.version.clone() })
+                }
+            }
+        } else if s.sign_in is .In {
+            action(mut v, s, "ask", if s.offers_busy { "Asking Epic…" } else { "Show the builds" }, .Secondary, s.offers_busy, .AskOffers)
+        } else { quiet(mut v, s, "offersout", "Sign in to see them.") }
+
+        ui.kit.section_heading(mut v, "docker", "Development images from GitHub", tone(s))
+        quiet(mut v, s, "dockerabout", "These need a GitHub account linked to Epic, and its token in the settings.")
+        if s.tags is .Some(tags) {
+            for i in 0..std.num.min(tags.len(), 60) {
+                let t = tags[i].clone()
+                v.row("tag$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("name", t, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.text) }))
+                    action(mut v, s, "get", "Download", .Secondary, false, .GetDocker { tag: t.clone() })
+                }
+            }
+        } else {
+            action(mut v, s, "asktags", if s.tags_busy { "Asking GitHub…" } else { "Show the images" }, .Secondary, s.tags_busy, .AskTags)
+        }
+    }
+}
+
+fn projects(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    let open = s.current_project()
+    v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        sheet(s, mut v) { mut v =>
+            heading(s, mut v, "Projects", "Unreal projects on this computer") { mut v => action(mut v, s, "scan", "Look again", .Secondary, false, .Rescan) }
+            if s.projects.is_empty() { quiet(mut v, s, "none", "No project found. Add the folder where yours are in the settings.") }
+            for i in 0..s.projects.len() {
+                let p = s.projects[i].clone()
+                let chosen = s.project == .Some(p.path.clone())
+                let st = v.style(ui.Style { bg: .Some(c.surface), hover_bg: .Some(c.border), radius: 8.0, border_w: 1.0, border: .Some(if chosen { c.accent } else { c.border }) })
+                v.row("project$i", ui.Box { style: st, gap: 12.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
+                    picture(mut v, s, "picture", p.thumbnail ?? "", 72.0, 72.0)
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        text(mut v, "name", p.name, 14.0, ui.FACE_SEMIBOLD, c.text)
+                        quiet(mut v, s, "engine", engine_words(s, p))
+                        quiet(mut v, s, "path", p.dir())
+                    }
+                }
+                v.on_click(.OpenProject { path: p.path.clone() })
+            }
+        }
+        if open is .Some(p) {
+            ui.kit.divider_v(mut v, "edge", tone(s))
+            panel(s, mut v, "project-${p.path}") { mut v =>
+                text(mut v, "title", p.name, 18.0, ui.FACE_BOLD, c.text)
+                if !p.description.is_empty() { quiet(mut v, s, "about", p.description) }
+                ui.kit.section_heading(mut v, "with", "Engine", tone(s))
+                let at = engine_of(s, p)
+                let names = [short("${e.label()}   ${e.path}", 46) for e in s.engines]
+                dropdown(s, mut v, "engine", "Choose an engine", names, at) { ix => .PickEngine { ix } }
+                v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+                    if at is .Some(i) { action(mut v, s, "start", "Open in editor", .Primary, false, .Launch { engine: s.engines[i].path.clone(), project: p.path.clone() }) }
+                    action(mut v, s, "folder", "Open folder", .Secondary, false, .Show { target: p.dir() })
+                    action(mut v, s, "close", "Close", .Ghost, false, .CloseProject)
+                }
+                ui.kit.section_heading(mut v, "logs", "Logs and crashes", tone(s))
+                if s.logs.is_empty() { quiet(mut v, s, "nologs", "None yet.") }
+                for i in 0..std.num.min(s.logs.len(), 30) {
+                    let l = s.logs[i].clone()
+                    v.row("log$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.col("words", ui.Box {}) { mut v =>
+                            text(mut v, "name", short(l.name, 34), 13.0, ui.FACE_REGULAR, if l.crash { c.accent } else { c.text })
+                            quiet(mut v, s, "when", l.when)
+                        }
+                        action(mut v, s, "read", "Read", .Secondary, false, .OpenLog { path: l.path.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The engine a project opens with: the one it names, or else the one it was last opened with.
+pub fn engine_of(s: State, p: eam.project.Project) -> Option<u64> {
+    if eam.engine.find_for(s.engines, p.engine) is .Some(i) { return .Some(i) }
+    let last = s.settings.last_engine.lookup(p.path) ?? return .None
+    for i in 0..s.engines.len() { if s.engines[i].path == last { return .Some(i) } }
+    .None
+}
+
+fn engine_words(s: State, p: eam.project.Project) -> str {
+    if engine_of(s, p) is .Some(i) { return s.engines[i].label() }
+    if p.engine.is_empty() { "Names no engine" } else { "Wants engine ${p.engine}, which isn't here" }
+}
+
+fn stand_words(t: Task) -> str {
+    let p = t.progress
+    match t.stand {
+        .Waiting => "Waiting for its turn"
+        .Pausing => "Pausing…"
+        .Cancelling => "Cancelling…"
+        .Paused => "Paused at ${bytes_text(p.done)} of ${bytes_text(p.total)}"
+        .Done => "Done"
+        .Cancelled => "Cancelled"
+        .Failed { why } => why.clone()
+        .Running => match p.stage {
+            .Checking => "Checking what is already here"
+            .Fetching => "${bytes_text(p.done)} of ${bytes_text(p.total)}   ${bytes_text(t.speed)}/s"
+            .Copying => "Copying to the project"
+            .Unpacking => "Unpacking. This takes a while."
+        }
+    }
+}
+
+fn downloads(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    sheet(s, mut v) { mut v =>
+        let over = false
+        for t in s.tasks { if t.is_over() { over = true } }
+        heading(s, mut v, "Downloads", "Two at a time. A paused or interrupted one goes on where it stopped.") { mut v =>
+            action(mut v, s, "clear", "Clear finished", .Secondary, !over, .ClearOver)
+        }
+        if s.tasks.is_empty() { quiet(mut v, s, "none", "Nothing yet.") }
+        for t in s.tasks {
+            card(s, mut v, "task${t.id}") { mut v =>
+                v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        text(mut v, "name", t.title, 14.0, ui.FACE_SEMIBOLD, c.text)
+                        text(mut v, "how", short(stand_words(t), 200), 13.0, ui.FACE_REGULAR, if t.stand is .Failed { .. } { c.accent } else { c.muted })
+                    }
+                    if t.stand is .Running || t.stand is .Waiting { action(mut v, s, "pause", "Pause", .Secondary, false, .Pause { task: t.id }) }
+                    if t.stand is .Paused { action(mut v, s, "resume", "Resume", .Primary, false, .Resume { task: t.id }) }
+                    if t.stand is .Failed { .. } || t.stand is .Cancelled { action(mut v, s, "retry", "Try again", .Secondary, false, .Resume { task: t.id }) }
+                    if !t.is_over() && !(t.stand is .Cancelling) { action(mut v, s, "cancel", "Cancel", .Ghost, false, .Cancel { task: t.id }) }
+                }
+                if !t.is_over() && t.progress.total > 0 {
+                    let part = std.num.min(1.0f32, t.progress.done.to_f32() / t.progress.total.to_f32())
+                    ui.kit.progress_bar(mut v, "bar", part, std.num.max(200.0f32, s.width - SIDEBAR - 2.0 * PAD - 32.0), tone(s))
+                }
+            }
+        }
+    }
+}
+
+// ---- Settings and overlays --------------------------------------------------------------------
+
+fn folder_list(s: State, mut v: ui.View<Msg>, key: str, title: str, about: str, which: Folders, dirs: Vec<str>) {
+    card(s, mut v, key) { mut v =>
+        text(mut v, "title", title, 14.0, ui.FACE_SEMIBOLD, ink(s).text)
+        quiet(mut v, s, "about", about)
+        for i in 0..dirs.len() {
+            v.row("dir$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("path", dirs[i], .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO), color: .Some(ink(s).text) }))
+                if i > 0 { action(mut v, s, "first", "Use first", .Ghost, false, .FirstFolder { which, ix: i }) }
+                action(mut v, s, "remove", "Remove", .Ghost, false, .RemoveFolder { which, ix: i })
+            }
+        }
+        action(mut v, s, "add", "Add a folder", .Secondary, false, .PickFolder { which })
+    }
+}
+
+fn settings(s: State, mut v: ui.View<Msg>) {
+    let c = ink(s)
+    sheet(s, mut v) { mut v =>
+        heading(s, mut v, "Settings", "") { mut v =>
+            v.col("look", ui.Box { w: .Fixed { pt: 190.0 } }) { mut v => ui.kit.switch(mut v, "dark", "Dark colours", s.settings.dark, .Dark, tone(s)) }
+        }
+        folder_list(s, mut v, "vaults", "Vaults", "Downloads go into the first one.", .Vaults, s.settings.vaults)
+        folder_list(s, mut v, "engines", "Engines", "Where to look for engines. New ones are unpacked into the first folder.", .Engines, s.settings.engines)
+        folder_list(s, mut v, "projects", "Projects", "Where to look for projects. New ones are created in the first folder.", .Projects, s.settings.projects)
+        card(s, mut v, "github") { mut v =>
+            text(mut v, "title", "GitHub", 14.0, ui.FACE_SEMIBOLD, c.text)
+            quiet(mut v, s, "about", "For the engine images. The token needs the read:packages permission and is kept in your keyring.")
+            v.row("fields", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                entry(mut v, s, "user", "User name", s.settings.github_user, .Fixed { pt: 200.0 }) { move t => .User { text: move t } }
+                entry(mut v, s, "token", "Token", s.token, .Fill) { move t => .Token { text: move t } }
+                action(mut v, s, "save", "Check and save", .Primary, false, .SaveGitHub)
+            }
+        }
+        if s.session is .Some(who) {
+            card(s, mut v, "account") { mut v =>
+                v.row("line", ui.Box { align: .Center }) { mut v =>
+                    v.text_box("who", "Signed in as ${who.name}", .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.text) }))
+                    action(mut v, s, "leave", "Sign out", .Danger, false, .SignOut)
+                }
+            }
+        }
+    }
+}
+
+fn log_window(s: State, mut v: ui.View<Msg>, path: str, words: str) {
+    let c = ink(s)
+    v.col("log", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(PAD), style: v.style(ui.Style { overlay: true, bg: .Some(c.bg) }) }) { mut v =>
+        // Inside, because an overlay cuts off the shortcuts outside it.
+        v.key(.Escape, ui.Mods {}, .CloseLog)
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("path", path, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c.text) }))
+            action(mut v, s, "open", "Open in another program", .Secondary, false, .Show { target: path.clone() })
+            action(mut v, s, "close", "Close", .Primary, false, .CloseLog)
+        }
+        v.scroll("words", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(c.surface), radius: 8.0 }) }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c.text) })
+            // The newest lines come first, since they say how the run ended.
+            let lines = [l.clone() for l in words.split("\n")]
+            for i in 0..std.num.min(lines.len(), 1500) {
+                let line = lines[lines.len() - 1 - i]
+                v.item_styled(i, if line.is_empty() { " " } else { line }, st)
+            }
+        }
+    }
+}
+
+fn question(s: State, mut v: ui.View<Msg>) {
+    let q = s.question ?? return
+    let (title, words, yes) = match q {
+        .Delete { title, .. } => ("Delete from disk?", "This removes the downloaded files of $title from your vault. Projects that use it keep their copies.", "Delete")
+        .Claim { title, .. } => ("Add to your library?", "This adds $title to your Epic account under Fab's licence terms.", "Add")
+    }
+    ui.kit.dialog(mut v, "question", true, title, tone(s), .No) { mut v =>
+        quiet(mut v, s, "words", words)
+        v.row("answers", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            action(mut v, s, "no", "Cancel", .Secondary, false, .No)
+            action(mut v, s, "yes", yes, if q is .Delete { .. } { .Danger } else { .Primary }, false, .Yes)
+        }
+    }
+}

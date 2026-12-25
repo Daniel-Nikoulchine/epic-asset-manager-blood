@@ -1,0 +1,58 @@
+namespace eam.api
+
+fn sent(i: u64) -> http.ClientRequest needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests()[i].clone() }
+
+test "signing in sends the code and the client's credentials" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/account/api/oauth/token", 200, r#"{"access_token":"t","account_id":"a","expires_at":"2026-01-01T00:00:00Z"}"#)
+        let s = sign_in(.Code { code: "ab&c" })?
+        assert s.access_token == "t"
+        let r = sent(0)
+        assert r.body is .Text { data } && data == "grant_type=authorization_code&token_type=eg1&code=ab%26c"
+        assert r.headers.get("Authorization") == .Some("Basic MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y=")
+        assert r.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+    }
+}
+
+test "refusals carry the server's words" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/account/api/oauth/token", 400, r#"{"errorCode":"x","errorMessage":"The code has expired"}"#)
+        let r = try sign_in(.Code { code: "x" })
+        assert r.err() is .Some(t) && t.message() == "The server refused: The code has expired"
+    }
+}
+
+test "store manifests are tried in turn" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/launcher/api/public/assets/v2/platform/Windows/namespace/ue/catalogItem/id/app/App/label/Live", 200,
+            r#"{"elements":[{"manifests":[{"uri":"https://a.test/b/m.manifest","queryParams":[{"name":"sig","value":"1"},{"name":"x","value":"2"}]},{"uri":"http://plain.test/m"},{"uri":"https://c.test/d/m.manifest"}]}]}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://a.test/b/m.manifest?sig=1&x=2" }, 403, "")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://c.test/d/m.manifest" }, 200, "M")
+        let item = eam.library.Item { id: "id", catalog: "ue" }
+        let s = source("tok", item, "App")?
+        assert s.manifest == [77]
+        assert s.bases == ["https://a.test/b", "https://c.test/d"]
+        assert sent(0).headers.get("Authorization") == .Some("bearer tok")
+        // The token is for Epic alone; content servers must not see it.
+        assert sent(1).headers.get("Authorization") is .None
+    }
+}
+
+test "Fab manifests pair addresses with their base" {
+    let got = parse_fab_places(r#"{"downloadInfo":[{"distributionPointBaseUrls":["https://a.test/x"],"distributionPoints":[{"manifestUrl":"https://b.test/m"},{"manifestUrl":"https://a.test/x/m?s=1"}]}]}"#)?
+    assert got == [("https://a.test/x/m?s=1", "https://a.test/x")]
+}
+
+test "Fab searches" {
+    assert search_url(Search {}).ends_with("&sort_by=-createdAt")
+    assert search_url(Search { text: "rock & roll", free: true, cursor: .Some("a=") }).ends_with("&q=rock%20%26%20roll&is_free=1&cursor=a%3D")
+}
+
+test "cookies and image tags" {
+    assert cookie(["A=1; Path=/", "XSRF-TOKEN=ab=c; Secure"], "XSRF-TOKEN") == .Some("ab=c")
+    assert cookie(["A=1"], "B") is .None
+    assert tag_version("dev-5.3.2") == "5.3.2"
+    assert tag_version("dev-slim-5.3.2") == "5.3.2"
+    assert tag_version("runtime") == ""
+    assert tag_version("dev-5.3") == ""
+}

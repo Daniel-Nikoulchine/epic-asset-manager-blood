@@ -1,0 +1,7 @@
+/// The parts of Epic Asset Manager that need no window: Epic's and Fab's services, downloads,
+/// and the engines and projects on this computer.
+Package {
+    name: "eam"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

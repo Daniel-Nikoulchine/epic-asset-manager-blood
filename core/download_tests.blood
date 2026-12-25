@@ -1,0 +1,162 @@
+namespace eam.download
+
+const FIRST: str = "0000000000000000000000000000000A"
+const SECOND: str = "0000000000000000000000000000000B"
+
+fn sha(s: str) -> str { eam.manifest.sha1_hex(std.bytes.of_str(s)) }
+
+/// Three files over two chunks: `a` in the first, `b` across both, `run` in the second.
+fn plan(copies: Vec<Copy>) -> Plan {
+    let first = "hello world"
+    let second = "BLOOD"
+    Plan {
+        release: "Pack"
+        vault: "/vault"
+        temp: "/temp"
+        bases: ["https://one.test/x", "https://two.test/x"]
+        copies: copies.clone()
+        raw: [1, 2, 3]
+        manifest: eam.manifest.Manifest {
+            version: 18, app_name: "Pack", build_version: "1"
+            chunks: [
+                eam.manifest.Chunk { guid: FIRST, hash: 1, sha1: sha(first) }
+                eam.manifest.Chunk { guid: SECOND, hash: 2, sha1: sha(second) }
+            ]
+            files: [
+                eam.manifest.File { name: "Content/a.txt", sha1: sha("hello"), parts: [eam.manifest.Part { guid: FIRST, offset: 0, size: 5 }] }
+                eam.manifest.File { name: "b.txt", sha1: sha("worldBLO"), parts: [eam.manifest.Part { guid: FIRST, offset: 6, size: 5 }, eam.manifest.Part { guid: SECOND, offset: 0, size: 3 }] }
+                eam.manifest.File { name: "run", sha1: sha("OD"), executable: true, parts: [eam.manifest.Part { guid: SECOND, offset: 3, size: 2 }] }
+            ]
+        }
+    }
+}
+
+fn path_of(guid: str, hash: u64) -> str { "/x/ChunksV4/00/000000000000000${hash}_$guid.chunk" }
+
+fn serve(first: str, second: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(FIRST, 1) }, 200, eam.manifest.chunk_file(first, true, true))
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(SECOND, 2) }, 200, eam.manifest.chunk_file(second, false, true))
+}
+
+fn go() -> Order { .Go }
+fn ignore(_p: Progress) {}
+
+test "a release is built, copied and left complete" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        serve("hello world", "BLOOD")
+        std.sys.Fs.make_dir_all("/game")?
+        std.sys.write_text("/game/b.txt", "mine")?
+        std.sys.write_text("/game/run", "mine")?
+        let p = plan([Copy { dir: "/game" }, Copy { dir: "/over", overwrite: true }])
+        assert install(p, go, ignore)? is .Done
+        assert std.sys.Fs.read_text("/vault/Pack/data/Content/a.txt")? == "hello"
+        assert std.sys.Fs.read_text("/vault/Pack/data/b.txt")? == "worldBLO"
+        assert std.sys.Fs.read_text("/vault/Pack/data/run")? == "OD"
+        assert std.sys.Fs.read("/vault/Pack/manifest")? == [1, 2, 3]
+        assert std.sys.Fs.read_text("/game/Content/a.txt")? == "hello"
+        assert std.sys.Fs.read_text("/game/b.txt")? == "mine"
+        assert std.sys.Fs.read_text("/over/b.txt")? == "worldBLO"
+        assert is_complete("/vault/Pack")
+        assert !std.sys.Fs.exists("/temp/Pack")?
+        assert http.ClientStubCtrl.request_count() == 2
+
+        // Nothing is fetched again while the files are right; overwriting keeps a backup.
+        http.ClientStubCtrl.clear_requests()
+        std.sys.write_text("/over/b.txt", "changed")?
+        assert install(p, go, ignore)? is .Done
+        assert http.ClientStubCtrl.request_count() == 0
+        assert std.sys.Fs.read_text("/over/b.txt")? == "worldBLO"
+        assert std.sys.Fs.read_text("/over/b.txt.bak")? == "changed"
+
+        // A damaged file is repaired from only the chunks it needs.
+        std.sys.write_text("/vault/Pack/data/run", "XX")?
+        assert install(plan([]), go, ignore)? is .Done
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Fs.read_text("/vault/Pack/data/run")? == "OD"
+    }
+}
+
+test "a bad server is passed over for the next one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://one.test${path_of(FIRST, 1)}" }, 200, std.bytes.of_str("<html>"))
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://one.test${path_of(SECOND, 2)}" }, 503, [])
+        serve("hello world", "BLOOD")
+        assert install(plan([]), go, ignore)? is .Done
+        assert is_complete("/vault/Pack")
+    }
+}
+
+test "wrong bytes never reach the vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        serve("HELLO WORLD", "BLOOD")
+        let r = try install(plan([]), go, ignore)
+        assert r == .Err(Broken { why: "Some parts couldn't be downloaded. a chunk doesn't match its checksum" })
+        assert !is_complete("/vault/Pack")
+        assert !std.sys.Fs.exists("/vault/Pack/data/Content/a.txt")?
+    }
+}
+
+test "pausing keeps what is there and cancelling removes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        serve("hello world", "BLOOD")
+        assert install(plan([]), || .Pause, ignore)? is .Paused
+        assert std.sys.Fs.exists("/vault/Pack/data")?
+        assert !is_complete("/vault/Pack")
+        assert install(plan([]), || .Cancel, ignore)? is .Cancelled
+        assert !std.sys.Fs.exists("/vault/Pack")?
+
+        // Cancelling a repair leaves the finished release alone.
+        assert install(plan([]), go, ignore)? is .Done
+        assert install(plan([]), || .Cancel, ignore)? is .Cancelled
+        assert is_complete("/vault/Pack")
+    }
+}
+
+test "release names can't leave the vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        for bad in ["..", "a/b", ""] {
+            assert (try install(Plan { release: bad.clone(), ..plan([]) }, go, ignore)).is_err()
+        }
+    }
+}
+
+fn ranged(from: u64, body: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Range", "bytes $from-9/10")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/e.zip" }, 206, move h, std.bytes.of_str(body)))
+}
+
+test "a large file goes on where it stopped" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/e")?
+        std.sys.write_text("/e/e.zip", "0123")?
+        ranged(4, "456789")?
+        assert fetch_file("https://one.test/e.zip", "", "/e/e.zip", 10, go, ignore)? is .Done
+        assert std.sys.Fs.read_text("/e/e.zip")? == "0123456789"
+        assert http.ClientStubCtrl.requests()[0].headers.get("Range") == .Some("bytes=4-")
+        assert fetch_file("https://one.test/e.zip", "", "/e/e.zip", 10, go, ignore)? is .Done
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a server without ranges starts the file over" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/e")?
+        std.sys.write_text("/e/e.zip", "0123")?
+        http.ClientStubCtrl.on_get("/e.zip", 200, "0123456789")
+        assert fetch_file("https://one.test/e.zip", "", "/e/e.zip", 10, go, ignore)? is .Done
+        assert std.sys.Fs.read_text("/e/e.zip")? == "0123456789"
+    }
+}
+
+test "wrong ranges and short files are reported" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/e")?
+        std.sys.write_text("/e/e.zip", "0123")?
+        ranged(0, "0123456789")?
+        assert (try fetch_file("https://one.test/e.zip", "", "/e/e.zip", 10, go, ignore)).is_err()
+        assert std.sys.Fs.read_text("/e/e.zip")? == "0123"
+        http.ClientStubCtrl.on_get("/f.zip", 200, "01")
+        assert (try fetch_file("https://one.test/f.zip", "", "/e/f.zip", 10, go, ignore)) == .Err(Broken { why: "The download ended after 2 of 10 bytes" })
+    }
+}

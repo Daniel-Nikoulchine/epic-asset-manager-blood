@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Epic Asset Manager
+Comment=Manage Unreal Engine assets, engines and projects
+Type=Application
+Exec=epic-asset-manager %u
+Terminal=false
+Categories=Development;Utility;
+Keywords=Unreal;Engine;Assets;Epic;
+Icon=io.github.achetagames.epic_asset_manager
+MimeType=x-scheme-handler/com.epicgames.launcher;

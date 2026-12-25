@@ -1,0 +1,349 @@
+/// The workers: everything that waits on a network, a disk or another program.
+namespace eam.desktop
+
+/// Pictures are shown at most this large, so bigger ones are shrunk before they reach the screen.
+const PICTURE_W: u32 = 448
+const PICTURE_H: u32 = 252
+
+bundle Outside = { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+
+/// Does one job and reports with `tell`, always ending in `Finished`.
+pub fn work(move job: Job, places: eam.settings.Places, board: std.sync.Shared<std.sync.Mutex<Board>>, tell: |move Event| -> ()) needs { Outside } {
+    let settings = std.sync.Shared.with_mutex(board, { mut b => b.settings.clone() })
+    let session = std.sync.Shared.with_mutex(board, { mut b => b.session.clone() })
+    let is_download: Option<u64> = if job is .Download { task, .. } { .Some(task) } else { .None }
+    provide { http.Client.Redirects(http.RedirectConfig {}) } {
+        try { perform(move job, places, settings, session, board, tell)? } catch {
+            eam.api.Trouble.Refused { status: 401, .. } => tell(.SignedOut { why: "Epic ended the session. Sign in again." })
+            eam.api.Trouble.Refused { status, detail } => complain(is_download, eam.api.Trouble.Refused { status, detail }.message(), tell)
+            eam.api.Trouble.Offline { detail } => complain(is_download, eam.api.Trouble.Offline { detail }.message(), tell)
+            eam.api.Trouble.Odd { what } => complain(is_download, eam.api.Trouble.Odd { what }.message(), tell)
+            eam.system.Failed { why } => complain(is_download, why, tell)
+            eam.download.Broken { why } => complain(is_download, why, tell)
+            eam.manifest.Unreadable { reason } => complain(is_download, "The release can't be read: $reason", tell)
+            std.sys.IoError { path, kind } => complain(is_download, "Can't use $path: $kind", tell)
+            std.Malformed { .. } => complain(is_download, "The file isn't text", tell)
+            std.json.Bad { .. } => complain(is_download, "The project file is damaged", tell)
+        }
+    }
+    tell(.Finished)
+}
+
+fn complain(task: Option<u64>, why: str, tell: |move Event| -> ()) {
+    match task {
+        .Some(id) => tell(.Broke { task: id, why: why.clone() })
+        .None => tell(.Note { text: why.clone(), bad: true })
+    }
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn perform(move job: Job, places: eam.settings.Places, settings: eam.settings.Settings, session: Option<eam.auth.Session>, board: std.sync.Shared<std.sync.Mutex<Board>>, tell: |move Event| -> ())
+    needs { Outside }
+    fails { eam.api.Trouble, eam.system.Failed, eam.download.Broken, eam.manifest.Unreadable, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let token = match session {
+        .Some(s) => s.access_token.clone()
+        .None => ""
+    }
+    match move job {
+        .Resume => resume(tell)?
+        .SignIn { code } => welcome(eam.api.sign_in(.Code { code })?, tell)
+        .Renew => if session is .Some(s) { welcome(eam.api.sign_in(.Refresh { token: s.refresh_token.clone() })?, tell) }
+        .SignOut => {
+            eam.system.forget(.Session)
+            if session is .Some(s) { let _ = try eam.api.sign_out(s) }
+        }
+        .Library => if session is .Some(s) { fetch_library(s, places, tell)? }
+        .Picture { url } => load_picture(url, places, tell)
+        .Search { search } => {
+            let more = search.cursor is .Some(_)
+            tell(.Listings { page: eam.api.search(search)?, more })
+        }
+        .Listing { uid } => { let text = eam.api.listing_text(uid)?; tell(.Listing { uid, text }) }
+        .Claim { uid } => {
+            eam.api.claim(token, uid)?
+            tell(.Claimed { uid })
+        }
+        .Scan => scan(places, settings, tell)
+        .Logs { dir } => { let logs = eam.project.logs(dir); tell(.Logs { dir, logs }) }
+        .ReadLog { path } => { let text = tail(path)?; tell(.LogText { path, text }) }
+        .Offers => tell(.Offers { offers: offers(token)? })
+        .Tags => tell(.Tags { tags: eam.api.registry_tags(registry_pass(settings)?)? })
+        .GitHub { user, token: secret } => {
+            let _ = eam.api.registry_pass(user, secret)?
+            eam.system.keep(.GitHub, secret)?
+            tell(.Note { text: "GitHub accepted the token", bad: false })
+        }
+        .Pick { which } => if eam.system.pick_folder("Choose a folder")? is .Some(path) { tell(.Picked { which, path: path.clone() }) }
+        .Show { target } => eam.system.show(target)?
+        .Launch { engine, project } => eam.system.launch(engine, project)?
+        .SetEngine { project, association } => {
+            eam.project.set_engine(project, association)?
+            scan(places, settings, tell)
+        }
+        .Delete { release } => {
+            // Only a folder this program or the original made: one with the release's files in it.
+            while eam.settings.vault_copy(settings.vaults, release) is .Some(dir) { std.sys.Fs.remove_tree(dir)? }
+            scan(places, settings, tell)
+        }
+        .Download { task, work: what } => {
+            let end = download(task, what, token, settings, board, tell)?
+            scan(places, settings, tell)
+            tell(.Ended { task, end })
+        }
+    }
+}
+
+fn welcome(move s: eam.auth.Session, tell: |move Event| -> ()) needs { std.sys.Process } {
+    match try eam.system.keep(.Session, std.json.encode(s)) {
+        .Ok(_) => {}
+        .Err(e) => tell(.Note { text: "${e.why}. You'll have to sign in again next time.", bad: true })
+    }
+    tell(.SignedIn { session: move s })
+}
+
+fn resume(tell: |move Event| -> ()) needs { Outside } fails { eam.api.Trouble } {
+    let saved = eam.system.recall(.Session) ?? return tell(.SignedOut { why: "" })
+    let s = std.json.decode<eam.auth.Session>(saved) ?? return tell(.SignedOut { why: "" })
+    let step = s.next_step(now_secs())
+    if step is .Verify {
+        match try eam.api.verify(s) {
+            .Ok(_) => return tell(.SignedIn { session: move s })
+            .Err(t) => match t {
+                .Refused { .. } => step = if s.refresh_token.is_empty() { .SignIn } else { .Refresh }
+                _ => fail t
+            }
+        }
+    }
+    if step is .Refresh {
+        match move try eam.api.sign_in(.Refresh { token: s.refresh_token.clone() }) {
+            .Ok(fresh) => return welcome(move fresh, tell)
+            .Err(t) => if !(t is .Refused { .. }) { fail t }
+        }
+    }
+    eam.system.forget(.Session)
+    tell(.SignedOut { why: "The session is over. Sign in again." })
+}
+
+// ---- Library ----------------------------------------------------------------------------------
+
+@derive(std.Json)
+struct Cached { items: Vec<eam.library.Item> }
+
+fn fetch_library(s: eam.auth.Session, places: eam.settings.Places, tell: |move Event| -> ()) needs { http.Client, std.sys.Fs } fails { eam.api.Trouble, std.sys.IoError } {
+    let file = std.path.join(places.cache, "library-${eam.manifest.sha1_hex(std.bytes.of_str(s.account_id))}.json")
+    let cached = std.json.decode<Cached>(std.sys.Fs.read_text(file) ?? "") ?? Cached { items: [] }
+    // What was there last time shows at once; the rest follows.
+    if !cached.items.is_empty() { tell(.Items { items: cached.items.clone() }) }
+
+    let owned = eam.api.owned(s.access_token)?
+    let stamps = eam.library.stamps(owned)
+    let known: Map<str, u64> = Map.new()
+    for i in 0..cached.items.len() { known.insert(cached.items[i].id.clone(), i) }
+    let items: Vec<eam.library.Item> = []
+    let missing: Vec<eam.library.Owned> = []
+    let seen: Set<str> = Set.new()
+    for o in owned {
+        if !seen.insert(o.id.clone()) { continue }
+        let i = known.lookup(o.id) ?? cached.items.len()
+        if i < cached.items.len() && cached.items[i].stamp == (stamps.lookup(o.id) ?? "") { items.push(cached.items[i].clone()) } else { missing.push(o.clone()) }
+    }
+    let total = items.len() + missing.len()
+    let at: u64 = 0
+    while at < missing.len() {
+        tell(.Loading { done: items.len(), total })
+        let end = std.num.min(at + 32, missing.len())
+        for found in eam.api.catalog_items(s.access_token, missing.slice(at, end))? {
+            let stamp = stamps.lookup(found.id) ?? ""
+            items.push(eam.library.Item { stamp, ..found.clone() })
+        }
+        at = end
+        tell(.Items { items: items.clone() })
+    }
+
+    let cursor: Option<str> = .None
+    loop {
+        match move try eam.api.fab_library(s.access_token, s.account_id, cursor) {
+            .Ok(page) => {
+                for i in page.items { items.push(i.clone()) }
+                cursor = page.next.clone()
+            }
+            .Err(t) => {
+                // Fab is a service of its own; without it the store's items are still worth showing.
+                tell(.Note { text: "Fab's part of the library is missing. ${t.message()}", bad: true })
+                for i in cached.items { if i.origin is .Fab { items.push(i.clone()) } }
+                cursor = .None
+            }
+        }
+        if cursor is .None { break }
+    }
+    std.sys.Fs.make_dir_all(places.cache)?
+    std.sys.write_text(file, std.json.encode(Cached { items: items.clone() }))?
+    tell(.Items { items: move items })
+    tell(.Loaded)
+}
+
+/// Loads a picture, from the disk when it was fetched before. A picture that can't be had is
+/// no reason to bother the user; the tile keeps its placeholder.
+fn load_picture(url: str, places: eam.settings.Places, tell: |move Event| -> ()) needs { http.Client, std.sys.Fs } {
+    let is_file = url.starts_with("/")
+    let file = if is_file { url.clone() } else { std.path.join(places.cache, "images/${eam.manifest.sha1_hex(std.bytes.of_str(url))}") }
+    let bytes = std.sys.Fs.read(file) ?? []
+    if bytes.is_empty() && !is_file {
+        bytes = eam.api.fetch(url) ?? return
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(places.cache, "images"))
+        let _ = try std.sys.Fs.write_atomic(file, bytes)
+    }
+    let full = image.decode(bytes, image.Caps.default()) ?? return
+    let w = std.num.min(full.w, PICTURE_W)
+    let h = std.num.max(1u32, (full.h.to_u64() * w.to_u64() / std.num.max(1u32, full.w).to_u64()).to_u32())
+    if h > PICTURE_H { h = PICTURE_H; w = std.num.max(1u32, (full.w.to_u64() * h.to_u64() / full.h.to_u64()).to_u32()) }
+    let small = image.resize(full, w, h) ?? return
+    tell(.Picture { url: url.clone(), w: small.w, h: small.h, rgba: small.pixels })
+}
+
+// ---- This computer ----------------------------------------------------------------------------
+
+fn scan(places: eam.settings.Places, settings: eam.settings.Settings, tell: |move Event| -> ()) needs { std.sys.Fs } {
+    let have: Vec<str> = []
+    for v in settings.vaults {
+        for e in std.sys.Fs.list(v) ?? [] {
+            if e.kind is .Dir && eam.download.is_complete(std.path.join(v, e.name)) { have.push(e.name.clone()) }
+        }
+    }
+    tell(.Local { engines: eam.engine.scan(places.home, settings.engines), projects: eam.project.scan(settings.projects), have })
+}
+
+/// The end of a log: at most 256 KiB, starting on a whole line.
+fn tail(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let from: u64 = if bytes.len() > 262_144 { bytes.len() - 262_144 } else { 0 }
+    while from > 0 && from < bytes.len() && bytes[from - 1] != 10u8 { from += 1 }
+    std.text.from_utf8_lossy(bytes[from..])
+}
+
+// ---- Downloads --------------------------------------------------------------------------------
+
+/// Epic's website keeps its session in cookies, so these requests get a jar of their own.
+fn offers(token: str) -> Vec<eam.engine.Offer> needs { http.Client, std.sys.Clock, std.sys.Random } fails { eam.api.Trouble, std.sys.IoError } {
+    let jar = std.sync.Shared.new_mutex(http.CookieJar.new()?)
+    defer std.sync.Shared.release_mutex(move jar)
+    let ours = jar.share()
+    defer std.sync.Shared.release_mutex(move ours)
+    provide { http.Client.Cookies(ours) } { eam.api.engine_offers(token)? }
+}
+
+fn registry_pass(settings: eam.settings.Settings) -> str needs { http.Client, std.sys.Process } fails { eam.api.Trouble, eam.system.Failed } {
+    let secret = eam.system.recall(.GitHub) ?? fail eam.system.Failed { why: "Add your GitHub user name and token in the settings first" }
+    eam.api.registry_pass(settings.github_user, secret)?
+}
+
+fn download(task: u64, what: Work, token: str, settings: eam.settings.Settings, board: std.sync.Shared<std.sync.Mutex<Board>>, tell: |move Event| -> ()) -> eam.download.End
+    needs { Outside }
+    fails { eam.api.Trouble, eam.system.Failed, eam.download.Broken, eam.manifest.Unreadable, std.sys.IoError }
+{
+    match what {
+        .Release { item, release, copies } => {
+            if settings.vaults.is_empty() { fail eam.download.Broken { why: "Add a vault folder in the settings first" } }
+            let old = eam.settings.vault_copy(settings.vaults, release)
+            if old is .Some(dir) && eam.download.is_complete(dir) {
+                // Everything is here already, so this needs no network.
+                tell(.Progress { task, progress: eam.download.Progress { stage: .Copying } })
+                for c in copies { copy_tree(std.path.join(dir, "data"), c.dir, c.overwrite)? }
+                return .Done
+            }
+            let source = eam.api.source(token, item, release)?
+            let manifest = eam.manifest.parse(source.manifest)?
+            let vault = match old {
+                .Some(dir) => std.path.parent(dir) ?? settings.vaults[0].clone()
+                .None => settings.vaults[0].clone()
+            }
+            let plan = eam.download.Plan { release: release.clone(), manifest, raw: source.manifest.clone(), bases: source.bases.clone(), vault, temp: settings.temp.clone(), copies: copies.clone() }
+            eam.download.install(plan, || order(board, task), |p| tell(.Progress { task, progress: p }))?
+        }
+        .EpicEngine { version } => {
+            let base = engines_folder(settings)?
+            let found: Option<eam.engine.Offer> = .None
+            // The addresses expire, so a resumed download asks for a new one.
+            for o in offers(token)? { if o.version == version { found = .Some(o.clone()) } }
+            let .Some(offer) = found else { fail eam.download.Broken { why: "Epic no longer offers $version" } }
+            let archive = std.path.join(base, "epic/${offer.name}")
+            let end = eam.download.fetch_file(offer.url, "", archive, offer.size, || order(board, task), |p| tell(.Progress { task, progress: p }))?
+            if !(end is .Done) { return end }
+            tell(.Progress { task, progress: eam.download.Progress { stage: .Unpacking } })
+            let target = std.path.join(base, version)
+            let part = unpack_folder(target)?
+            eam.system.unzip(archive, part)?
+            std.sys.Fs.rename(part, target)?
+            std.sys.Fs.remove(archive)?
+            .Done
+        }
+        .DockerEngine { tag } => docker_engine(task, tag, settings, board, tell)?
+    }
+}
+
+fn docker_engine(task: u64, tag: str, settings: eam.settings.Settings, board: std.sync.Shared<std.sync.Mutex<Board>>, tell: |move Event| -> ()) -> eam.download.End
+    needs { Outside }
+    fails { eam.api.Trouble, eam.system.Failed, eam.download.Broken, std.sys.IoError }
+{
+    let base = engines_folder(settings)?
+    let layers = eam.api.registry_layers(registry_pass(settings)?, tag)?
+    let total: u64 = 0
+    for l in layers { total += l.size }
+    let files = [std.path.join(base, "docker/${l.digest.replace(":", "-")}") for l in layers]
+    let done: u64 = 0
+    for i in 0..layers.len() {
+        // A pass lasts minutes and a layer can take longer, so each gets a new one.
+        let pass = registry_pass(settings)?
+        let end = fetch_layer(layers[i], pass, files[i], eam.download.Progress { stage: .Fetching, done, total }, task, board, tell)?
+        if end is .Paused { return .Paused }
+        if end is .Cancelled {
+            for f in files { let _ = try std.sys.Fs.remove(f) }
+            return .Cancelled
+        }
+        done += layers[i].size
+    }
+    tell(.Progress { task, progress: eam.download.Progress { stage: .Unpacking } })
+    let target = std.path.join(base, tag)
+    let part = unpack_folder(target)?
+    for f in files { eam.system.untar_engine(f, part)? }
+    std.sys.Fs.rename(part, target)?
+    for f in files { std.sys.Fs.remove(f)? }
+    .Done
+}
+
+/// Fetches one layer of an image; `so_far` is where the whole image stood before it.
+fn fetch_layer(l: eam.api.Layer, pass: str, file: str, so_far: eam.download.Progress, task: u64, board: std.sync.Shared<std.sync.Mutex<Board>>, tell: |move Event| -> ()) -> eam.download.End
+    needs { http.Client, std.sys.Fs }
+    fails { eam.download.Broken }
+{
+    eam.download.fetch_file(l.url(), pass, file, l.size, || order(board, task), |p| tell(.Progress { task, progress: eam.download.Progress { stage: .Fetching, done: so_far.done + p.done, total: so_far.total, fetched: so_far.done + p.done } }))?
+}
+
+fn order(board: std.sync.Shared<std.sync.Mutex<Board>>, task: u64) -> eam.download.Order {
+    std.sync.Shared.with_mutex(board, { mut b => b.orders.lookup(task) ?? .Go })
+}
+
+fn engines_folder(settings: eam.settings.Settings) -> str fails { eam.download.Broken } {
+    if settings.engines.is_empty() { fail eam.download.Broken { why: "Add an engine folder in the settings first" } }
+    settings.engines[0].clone()
+}
+
+/// Makes the folder an engine is unpacked into. It gets the engine's name only once everything
+/// is in it, so half an engine never looks like a whole one.
+fn unpack_folder(target: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, eam.download.Broken } {
+    if std.sys.Fs.exists(target)? { fail eam.download.Broken { why: "$target is already there" } }
+    let part = "$target.unpacking"
+    if std.sys.Fs.exists(part)? { std.sys.Fs.remove_tree(part)? }
+    std.sys.Fs.make_dir_all(part)?
+    part
+}
+
+fn copy_tree(from: str, to: str, overwrite: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(from)? {
+        let a = std.path.join(from, e.name)
+        let b = std.path.join(to, e.name)
+        if e.kind is .Dir { copy_tree(a, b, overwrite)? } else if e.kind is .File { eam.download.copy_to(a, b, overwrite)? }
+    }
+}

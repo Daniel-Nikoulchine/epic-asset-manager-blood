@@ -1,0 +1,115 @@
+/// Things other programs do for this one: keep secrets, unpack archives, open folders.
+namespace eam.system
+
+/// Another program couldn't do its part, with a sentence for the user.
+@derive(Eq, Show)
+pub struct Failed { pub why: str }
+
+const APP: str = "epic-asset-manager"
+
+/// Which secret is meant.
+@derive(Copy, Eq, Show)
+pub enum Secret { Session, GitHub }
+
+fn Secret.type_name(s: Secret) -> str {
+    match s {
+        .Session => "session"
+        .GitHub => "github-token"
+    }
+}
+
+fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// Runs a program to its end and returns what it printed.
+fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    try { std.sys.Process.run(command(program, args))?.stdout } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Failed { why: "$program isn't installed" }
+        std.sys.IoError { kind, .. } => fail Failed { why: "$program couldn't run: $kind" }
+        std.sys.Nonzero { output, .. } => fail Failed { why: "$program failed: ${last_line(output.stderr)}" }
+    }
+}
+
+fn last_line(text: str) -> str {
+    let out = ""
+    for l in text.lines() { if !l.trim().is_empty() { out = l.trim().clone() } }
+    out
+}
+
+/// Stores a secret in the desktop's keyring. It goes through a pipe, because a program's
+/// arguments are visible to every other program.
+pub fn keep(s: Secret, value: str) needs { std.sys.Process } fails { Failed } {
+    let c = command("secret-tool", ["store", "--label=Epic Asset Manager (${s.type_name()})", "application", APP, "type", s.type_name()])
+    let stored = try {
+        let child = std.sys.spawn_stdin(c)?
+        let wrote = (try child.write_all(std.bytes.of_str(value))).is_ok()
+        let out = std.sys.PipeChild.close(move child)?
+        wrote && out.status is .Code { code: 0 }
+    } catch { std.sys.IoError { .. } => fail Failed { why: "The keyring can't be used: secret-tool isn't installed" } }
+    if !stored { fail Failed { why: "The keyring refused to store the sign-in" } }
+}
+
+pub fn recall(s: Secret) -> Option<str> needs { std.sys.Process } {
+    let v = run("secret-tool", ["lookup", "application", APP, "type", s.type_name()]) ?? return .None
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn forget(s: Secret) needs { std.sys.Process } { let _ = try run("secret-tool", ["clear", "application", APP, "type", s.type_name()]) }
+
+/// Unpacks an engine archive, keeping which files are programs.
+pub fn unzip(archive: str, into: str) needs { std.sys.Process } fails { Failed } { let _ = run("unzip", ["-q", "-o", archive.clone(), "-d", into.clone()])? }
+
+/// Unpacks the engine's folder from one layer of Epic's container image.
+pub fn untar_engine(layer: str, into: str) needs { std.sys.Process } fails { Failed } {
+    let folder = "home/ue4/UnrealEngine"
+    // Its messages are matched below, so they must not be translated.
+    match try run("env", ["LC_ALL=C", "tar", "-xzf", layer.clone(), "-C", into.clone(), "--strip-components=3", "--no-same-owner", folder]) {
+        .Ok(_) => {}
+        // Most layers hold only the operating system.
+        .Err(e) => if !e.why.contains("Not found in archive") && !e.why.contains("previous errors") { fail e }
+    }
+}
+
+/// Shows a file, folder or web page in the program the desktop uses for it.
+pub fn show(target: str) needs { std.sys.Process } fails { Failed } { start("xdg-open", [target.clone()], "")? }
+
+/// Starts a program that goes on when this one ends.
+fn start(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { Failed } {
+    let c = command(program, args)
+    std.sys.in_dir(mut c, cwd)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(c, options) ?? fail Failed { why: "$program couldn't be started" }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; std.sys.IoChild.abort(move left); fail Failed { why: "$program couldn't be started" } }
+    }
+}
+
+/// Opens the editor of the engine in `engine`, with a project when one is named.
+pub fn launch(engine: str, project: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let .Some(editor) = eam.engine.editor(engine) else { fail Failed { why: "There is no Unreal editor in $engine" } }
+    // Newer versions of glibc crash the editor when they sort its libraries the new way.
+    let args: Vec<str> = ["GLIBC_TUNABLES=glibc.rtld.dynamic_sort=2", editor]
+    if !project.is_empty() { args.push(project.clone()) }
+    start("env", args, engine)?
+}
+
+/// Asks the user for a folder; nothing when they change their mind.
+pub fn pick_folder(title: str) -> Option<str> needs { std.sys.Process } fails { Failed } {
+    match try run("zenity", ["--file-selection", "--directory", "--title=$title"]) {
+        .Ok(p) => return folder_line(p)
+        .Err(e) => if !e.why.contains("isn't installed") { return .None }
+    }
+    match try run("kdialog", ["--title", title.clone(), "--getexistingdirectory", "."]) {
+        .Ok(p) => folder_line(p)
+        .Err(e) => if e.why.contains("isn't installed") { fail Failed { why: "Install zenity or kdialog to pick folders, or type the path" } } else { .None }
+    }
+}
+
+fn folder_line(s: str) -> Option<str> {
+    let t = s.trim().clone()
+    if t.starts_with("/") { .Some(t) } else { .None }
+}

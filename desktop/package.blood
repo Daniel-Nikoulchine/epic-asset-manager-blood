@@ -1,0 +1,12 @@
+/// The desktop program: its window, and the workers behind it.
+Package {
+    name: "eam.desktop"
+    entry: "eam.desktop.main"
+    deps: [
+        Dep { name: "eam", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

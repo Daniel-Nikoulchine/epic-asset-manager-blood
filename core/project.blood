@@ -1,0 +1,128 @@
+/// Unreal projects on this computer, and their logs.
+namespace eam.project
+
+/// Projects sit near the top of the folders the user names; looking deeper would crawl content.
+const MAX_DEPTH: u64 = 4
+
+@derive(Eq, Show)
+pub struct Project {
+    /// The `.uproject` file.
+    pub path: str
+    pub name: str
+    /// The engine it asks for, as written in the file.
+    pub engine: str = ""
+    pub description: str = ""
+    pub thumbnail: Option<str> = .None
+}
+
+/// The folder a project's file is in.
+pub fn Project.dir(p: Project) -> str { std.path.parent(p.path) ?? "" }
+
+/// Every project below `dirs`, by name.
+pub fn scan(dirs: Vec<str>) -> Vec<Project> needs { std.sys.Fs } {
+    let out: Vec<Project> = []
+    for d in dirs { walk(d, 0, mut out) }
+    out.sort_by { a, b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+    out
+}
+
+fn walk(dir: str, depth: u64, mut out: Vec<Project>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    let found = false
+    for e in entries {
+        if !(e.kind is .Dir) && e.name.ends_with(".uproject") {
+            let path = std.path.join(dir, e.name)
+            let known = false
+            for p in out { if p.path == path { known = true } }
+            if !known { out.push(read(path)) }
+            found = true
+        }
+    }
+    // A project's own folders hold content, never another project.
+    if found || depth == MAX_DEPTH { return }
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") { walk(std.path.join(dir, e.name), depth + 1, mut out) }
+    }
+}
+
+/// Reads one project file. A damaged one still shows up, only without its details.
+pub fn read(path: str) -> Project needs { std.sys.Fs } {
+    let base = path.clone()
+    for part in path.split("/") { base = part.clone() }
+    let p = Project { path: path.clone(), name: base[0..base.len() - 9].clone() }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? std.json.Value.Null
+    p.engine = eam.json.text(v, "EngineAssociation")
+    p.description = eam.json.text(v, "Description")
+    let shot = std.path.join(p.dir(), "Saved/AutoScreenshot.png")
+    if std.sys.Fs.exists(shot) ?? false { p.thumbnail = .Some(shot) }
+    p
+}
+
+/// The text of a project file with its engine changed and everything else kept.
+pub fn with_engine(text: str, association: str) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    let out = std.json.object()
+    let done = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "EngineAssociation" {
+                out.push("EngineAssociation", .Str { value: association.clone() })
+                done = true
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !done { out.push("EngineAssociation", .Str { value: association.clone() }) }
+    std.json.format_pretty(out.finish().encode())?
+}
+
+/// Makes the project at `path` open with another engine.
+pub fn set_engine(path: str, association: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = with_engine(std.sys.Fs.read_text(path)?, association)?
+    std.sys.write_text(path, "$text\n")?
+}
+
+/// Reports whether `name` can name a new project. Unreal allows letters, digits and `_`,
+/// starting with a letter, up to twenty characters.
+pub fn is_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 20 { return false }
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        let letter = b >= 97u8 && b <= 122u8
+        if !letter && (i == 0 || !((b >= 48u8 && b <= 57u8) || b == 95u8)) { return false }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct Log {
+    pub path: str
+    pub name: str
+    /// `2026-01-31 12:00:00`, UTC.
+    pub when: str
+    pub crash: bool
+}
+
+/// The logs and crash reports of the project in `dir`, newest first.
+pub fn logs(dir: str) -> Vec<Log> needs { std.sys.Fs } {
+    let out: Vec<Log> = []
+    add_logs(std.path.join(dir, "Saved/Logs"), false, mut out)
+    let crashes = std.path.join(dir, "Saved/Crashes")
+    for e in std.sys.Fs.list(crashes) ?? [] {
+        if e.kind is .Dir { add_logs(std.path.join(crashes, e.name), true, mut out) }
+    }
+    out.sort_by { a, b => b.when.cmp(a.when) }
+    out
+}
+
+fn add_logs(dir: str, crash: bool, mut out: Vec<Log>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .File && std.text.ascii_lower_str(e.name).ends_with(".log") {
+            let path = std.path.join(dir, e.name)
+            let s = std.sys.Fs.stat(path) ?? continue
+            let when = std.time.format_rfc3339(s.modified)
+            out.push(Log { path, name: e.name.clone(), when: when[0..19].clone().replace("T", " "), crash })
+        }
+    }
+}

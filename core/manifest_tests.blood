@@ -1,0 +1,164 @@
+namespace eam.manifest
+
+// Builds the binary forms the way Epic's tools write them, so the reader is checked against
+// bytes laid out independently of it.
+fn put_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+fn put_guid(mut b: std.bytes.Bytes, last: u32) {
+    b.push_u32_le(0xDEAD_BEEF)
+    b.push_u32_le(1)
+    b.push_u32_le(2)
+    b.push_u32_le(last)
+}
+
+fn section(mut out: std.bytes.Bytes, body: std.bytes.Bytes) {
+    out.push_u32_le(body.len().to_u32() + 4)
+    out.push_bytes(body)
+}
+
+fn binary_body(name: str, content: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let meta = std.bytes.Bytes.new()
+    meta.push_byte(0)
+    meta.push_u32_le(18)
+    meta.push_byte(0)
+    meta.push_u32_le(0)
+    put_text(mut meta, "Pack5.3")
+    put_text(mut meta, "1.0-Windows")
+    put_text(mut meta, "run.exe")
+    section(mut out, meta)
+
+    let chunks = std.bytes.Bytes.new()
+    chunks.push_byte(0)
+    chunks.push_u32_le(1)
+    put_guid(mut chunks, 7)
+    chunks.push_u64_le(0x0123_4567_89AB_CDEF)
+    chunks.push_bytes(std.crypto.sha1(std.bytes.of_str(content)))
+    chunks.push_byte(4)
+    chunks.push_u32_le(1_048_576)
+    chunks.push_u64_le(999)
+    section(mut out, chunks)
+
+    let files = std.bytes.Bytes.new()
+    files.push_byte(0)
+    files.push_u32_le(1)
+    put_text(mut files, name)
+    files.push_u32_le(0)
+    files.push_bytes(std.crypto.sha1(std.bytes.of_str(content)))
+    files.push_byte(4)
+    files.push_u32_le(1)
+    put_text(mut files, "tag")
+    files.push_u32_le(1)
+    files.push_u32_le(28)
+    put_guid(mut files, 7)
+    files.push_u32_le(0)
+    files.push_u32_le(content.len().to_u32())
+    section(mut out, files)
+    out
+}
+
+fn wrap(body: std.bytes.Bytes, packed: bool) -> Vec<u8> {
+    let stored = if packed { std.compress.deflate.deflate_zlib(body) } else { body.view_of().to_vec() }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x44BE_C00C)
+    out.push_u32_le(41)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(stored.len().to_u32())
+    out.push_bytes(std.crypto.sha1(body))
+    out.push_byte(if packed { 1u8 } else { 0u8 })
+    out.push_u32_le(18)
+    out.push_bytes(stored)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn reason(bytes: [u8]) -> str {
+    try { let _ = parse(bytes)?; "accepted" } catch { Unreadable { reason } => reason }
+}
+
+test "binary manifest, packed and plain" {
+    for packed in [true, false] {
+        let m = parse(wrap(binary_body("Content/A.uasset", "hello"), packed))?
+        assert m.version == 18
+        assert m.app_name == "Pack5.3"
+        assert m.build_version == "1.0-Windows"
+        assert m.chunks.len() == 1
+        assert m.files[0].name == "Content/A.uasset"
+        assert m.files[0].executable
+        assert m.files[0].sha1 == sha1_hex(std.bytes.of_str("hello"))
+        assert m.download_size() == 999
+        assert m.disk_size() == 5
+        assert m.chunk_url("https://cdn.example/Builds/", m.chunks[0]) == "https://cdn.example/Builds/ChunksV4/04/0123456789ABCDEF_DEADBEEF000000010000000200000007.chunk"
+    }
+}
+
+test "damaged manifests are refused, never trapped on" {
+    let whole = wrap(binary_body("Content/A.uasset", "hello"), false)
+    for n in 0..whole.len() { assert reason(whole[0..n]) != "accepted" }
+    let flipped = whole.clone()
+    flipped[60] = flipped[60] ^ 1
+    assert reason(flipped) == "the manifest's checksum doesn't match"
+}
+
+test "file names can't leave the download folder" {
+    for name in ["../x", "/etc/passwd", "a/../../b", "a//b", "a\\b", "."] {
+        assert !is_safe_name(name)
+        assert reason(wrap(binary_body(name, "x"), true)).starts_with("unsafe file name")
+    }
+    assert is_safe_name("Content/..hidden/a.txt")
+}
+
+test "blob numbers" {
+    assert blob_number("165045004000")? == 273_829
+    assert blob_number("")? == 0
+    assert blob_hex("255001016")? == "ff0110"
+    assert (try blob_number("999")).is_err()
+    assert (try blob_number("12")).is_err()
+}
+
+test "JSON manifest" {
+    let text = r#"{"ManifestFileVersion":"013000000000","AppNameString":"Old","BuildVersionString":"1",
+        "FileManifestList":[{"Filename":"a.txt","FileHash":"001002","FileChunkParts":[{"Guid":"AB","Offset":"001000000000","Size":"000001000000"}]}],
+        "ChunkHashList":{"AB":"239205171137103069035001"},"ChunkShaList":{"AB":"AA"},"DataGroupList":{"AB":"042"},"ChunkFilesizeList":{"AB":"010000000000"}}"#
+    let m = parse(std.bytes.of_str(text))?
+    assert m.version == 13
+    assert m.files[0].parts[0] == Part { guid: "AB", offset: 1, size: 256 }
+    assert m.chunks[0].download_size == 10
+    assert m.chunk_url("b", m.chunks[0]) == "b/ChunksV3/42/${hex_u64(m.chunks[0].hash)}_AB.chunk"
+    assert m.chunks[0].hash == 0x0123_4567_89AB_CDEF
+}
+
+test "UTF-16 names" {
+    let r = Reader { data: [253, 255, 255, 255, 0x3D, 0xD8, 0x00, 0xDE, 0, 0] }
+    assert take_fstring(mut r)? == "😀"
+    assert r.at == 10
+}
+
+fn chunk_file(content: str, packed: bool, good: bool) -> Vec<u8> {
+    let raw = std.bytes.of_str(content)
+    let stored = if packed { std.compress.deflate.deflate_zlib(raw) } else { raw.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0xB1FE_3AA2)
+    out.push_u32_le(3)
+    out.push_u32_le(66)
+    out.push_u32_le(stored.len().to_u32())
+    put_guid(mut out, 7)
+    out.push_u64_le(0)
+    out.push_byte(if packed { 1u8 } else { 0u8 })
+    out.push_bytes(std.crypto.sha1(std.bytes.of_str(if good { content } else { "other" })))
+    out.push_byte(2)
+    out.push_u32_le(raw.len().to_u32())
+    out.push_bytes(stored)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "chunk files" {
+    assert open_chunk(chunk_file("payload", true, true))? == std.bytes.of_str("payload")
+    assert open_chunk(chunk_file("payload", false, true))? == std.bytes.of_str("payload")
+    assert (try open_chunk(chunk_file("payload", true, false))).is_err()
+    let whole = chunk_file("payload", true, true)
+    for n in 0..whole.len() { assert (try open_chunk(whole[0..n])).is_err() }
+}

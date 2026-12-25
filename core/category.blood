@@ -1,0 +1,27 @@
+/// Category expressions such as `assets&!games` or `assets|plugins`.
+namespace eam.category
+
+/// Evaluates `expr` left to right, asking `has` about each category name. `!` negates one name;
+/// `&` and `|` have no precedence over each other, and everything after an operator is its right side.
+pub fn matches(expr: str, has: |str| -> bool) -> bool {
+    // Because each operator takes the whole remainder, the first name that decides the
+    // expression settles it: a false name before `&`, or a true name before `|`.
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end < expr.len() && expr.byte(end) != 38u8 && expr.byte(end) != 124u8 { end += 1 }
+        let negated = end > start && expr.byte(start) == 33u8
+        let from = if negated { start + 1 } else { start }
+        let hit = has(expr[from..end].clone()) != negated
+        if end == expr.len() { return hit }
+        let is_and = expr.byte(end) == 38u8
+        if is_and && !hit { return false }
+        if !is_and && hit { return true }
+        start = end + 1
+    }
+}
+
+/// Reports whether `path` (`assets/environments`) names `category` anywhere, ignoring ASCII case.
+pub fn path_in(path: str, category: str) -> bool {
+    std.text.ascii_lower_str(path).contains(std.text.ascii_lower_str(category))
+}

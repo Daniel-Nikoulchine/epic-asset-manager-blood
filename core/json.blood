@@ -1,0 +1,60 @@
+/// Lenient reads from JSON other people's servers send: a missing or null field gives the
+/// empty value instead of failing a whole library over one odd entry.
+namespace eam.json
+
+pub fn text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+}
+
+pub fn number(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// The entries of an array field.
+pub fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match v.get_view(key) {
+        .Some(f) => entries(f)
+        .None => []
+    }
+}
+
+/// The entries of `v` itself, or none when it isn't an array.
+pub fn entries(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(e) { out.push(e.to_owned()) }
+        }
+    }
+    out
+}
+
+/// The texts of an array field, skipping entries of other kinds.
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in list(v, key) {
+        if e.as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// An object field, or null.
+pub fn child(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(f) => f.to_owned()
+        .None => std.json.Value.Null
+    }
+}

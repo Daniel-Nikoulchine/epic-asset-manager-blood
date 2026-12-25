@@ -1,0 +1,357 @@
+/// Downloads that can stop at any moment and pick up where they left off.
+///
+/// A release is built file by file from chunks. Whatever is finished stays on disk, so pausing is
+/// just ending early, and resuming, like retrying after a crash, is starting again: files that
+/// already have the right hash are kept, and so are chunks that were fetched but not yet used.
+namespace eam.download
+
+/// How many chunks are fetched together. Each is about a megabyte.
+const AT_ONCE: u64 = 16
+const ROUNDS: u64 = 4
+const BLOCK: u64 = 4 * 1024 * 1024
+const PART_SUFFIX: str = ".eam-part"
+/// Present in a vault folder until its download is complete.
+const MARKER: str = "incomplete"
+
+@derive(Copy, Eq, Show)
+pub enum Order { Go, Pause, Cancel }
+
+@derive(Copy, Eq, Show)
+pub enum End { Done, Paused, Cancelled }
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Checking, Fetching, Copying, Unpacking }
+
+/// How far a download is. `fetched` counts only bytes that came over the network just now, so a
+/// speed made from it isn't inflated by files that were already there.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub stage: Stage, pub done: u64 = 0, pub total: u64 = 0, pub fetched: u64 = 0 }
+
+/// A download that can't go on, with a sentence for the user.
+@derive(Eq, Show)
+pub struct Broken { pub why: str }
+
+/// A folder that gets a copy of every file, such as a project.
+@derive(Eq, Show)
+pub struct Copy { pub dir: str, pub overwrite: bool = false }
+
+/// Everything needed to install one release.
+pub struct Plan {
+    pub release: str
+    pub manifest: eam.manifest.Manifest
+    /// The manifest as it was sent, kept beside the files.
+    pub raw: Vec<u8> = []
+    pub bases: Vec<str>
+    pub vault: str
+    pub temp: str
+    pub copies: Vec<Copy> = []
+}
+
+/// Reports whether the release in vault folder `dir` is whole.
+pub fn is_complete(dir: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists(std.path.join(dir, "data")) ?? false) && !(std.sys.Fs.exists(std.path.join(dir, MARKER)) ?? true)
+}
+
+fn disk(e: std.sys.IoError) -> Broken { Broken { why: "Can't use the disk: $e" } }
+
+/// Installs the release into the vault, then copies it where `plan` says.
+pub fn install(plan: Plan, ask: () -> Order, tell: |Progress| -> ()) -> End needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    if !eam.manifest.is_safe_name(plan.release) || plan.release.contains("/") { fail Broken { why: "The release has an unusable name" } }
+    let dir = std.path.join(plan.vault, plan.release)
+    let temp = std.path.join(plan.temp, plan.release)
+    try { build(plan, dir, temp, ask, tell)? } catch {
+        std.sys.IoError { path, kind } => fail disk(std.sys.IoError { path, kind })
+        Broken { why } => fail Broken { why }
+    }
+}
+
+fn build(plan: Plan, dir: str, temp: str, ask: () -> Order, tell: |Progress| -> ()) -> End needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Broken, std.sys.IoError } {
+    let data = std.path.join(dir, "data")
+    let marker = std.path.join(dir, MARKER)
+    if !std.sys.Fs.exists(data)? {
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text(marker, "")?
+    }
+    std.sys.Fs.make_dir_all(temp)?
+    if !plan.raw.is_empty() { std.sys.Fs.write(std.path.join(dir, "manifest"), plan.raw)? }
+
+    let files = plan.manifest.files
+    let p = Progress { stage: .Checking, total: plan.manifest.disk_size() }
+    let todo: Vec<u64> = []
+    for i in 0..files.len() {
+        if stopped(ask, dir, temp)? is .Some(end) { return end }
+        if is_file(std.path.join(data, files[i].name), files[i])? { p.done += files[i].size() } else { todo.push(i) }
+        tell(p)
+    }
+
+    p.stage = .Fetching
+    let s = Store.open(plan, temp, todo)?
+    for n in 0..todo.len() {
+        let f = files[todo[n]]
+        let attempt: u64 = 0
+        loop {
+            match assemble(plan, mut s, todo, n, std.path.join(data, f.name), ask, tell, p)? {
+                .Built => break
+                .Stopped => {
+                    p.fetched = s.fetched
+                    return stopped(ask, dir, temp)? ?? .Paused
+                }
+                .Mismatch => {
+                    attempt += 1
+                    if attempt == 2 { fail Broken { why: "${f.name} doesn't match its checksum" } }
+                    // One of its chunks is bad on disk; fetch them all again.
+                    for part in f.parts { s.forget(part.guid) }
+                }
+            }
+        }
+        s.release(f)
+        p.done += f.size()
+        p.fetched = s.fetched
+        tell(p)
+    }
+
+    if !plan.copies.is_empty() {
+        p.stage = .Copying
+        p.done = 0
+        for f in files {
+            if stopped(ask, dir, temp)? is .Some(end) { return end }
+            for c in plan.copies { copy_to(std.path.join(data, f.name), std.path.join(c.dir, f.name), c.overwrite)? }
+            p.done += f.size()
+            tell(p)
+        }
+    }
+    std.sys.Fs.remove_tree(temp)?
+    if std.sys.Fs.exists(marker)? { std.sys.Fs.remove(marker)? }
+    .Done
+}
+
+/// Asks whether to go on. Cancelling removes what this download brought, but never a release
+/// that was already whole before it.
+fn stopped(ask: () -> Order, dir: str, temp: str) -> Option<End> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match ask() {
+        .Go => .None
+        .Pause => .Some(.Paused)
+        .Cancel => {
+            if std.sys.Fs.exists(temp)? { std.sys.Fs.remove_tree(temp)? }
+            if std.sys.Fs.exists(std.path.join(dir, MARKER))? { std.sys.Fs.remove_tree(dir)? }
+            .Some(.Cancelled)
+        }
+    }
+}
+
+/// Reports whether `path` already holds `f`.
+fn is_file(path: str, f: eam.manifest.File) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat(path) ?? return false
+    if !(s.kind is .File) || s.len != f.size() { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha1.new()
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
+    let at: u64 = 0
+    while at < s.len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, BLOCK, mut buf)?
+        if n == 0 { return false }
+        h.update(buf)
+        at += n
+    }
+    std.enc.hex_str(h.finish()) == f.sha1
+}
+
+// ---- Chunks on disk -------------------------------------------------------------------------
+
+/// The chunks of one download: which are on disk and how many files still need each.
+struct Store {
+    dir: str
+    have: Set<str>
+    uses: Map<str, u64>
+    index: Map<str, u64>
+    /// The chunk read last; neighbouring files often share one.
+    held: str = ""
+    bytes: Vec<u8> = []
+    fetched: u64 = 0
+}
+
+fn Store.open(plan: Plan, dir: str, todo: Vec<u64>) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Store { dir: dir.clone(), have: Set.new(), uses: Map.new(), index: Map.new() }
+    for i in 0..plan.manifest.chunks.len() { s.index.insert(plan.manifest.chunks[i].guid.clone(), i) }
+    for t in todo {
+        for p in plan.manifest.files[t].parts { s.uses.insert(p.guid.clone(), (s.uses.lookup(p.guid) ?? 0) + 1) }
+    }
+    for e in std.sys.Fs.list(dir)? { if s.uses.contains(e.name) { let _ = s.have.insert(e.name.clone()) } }
+    s
+}
+
+fn Store.path(s: Store, guid: str) -> str { std.path.join(s.dir, guid) }
+
+/// Drops a chunk that turned out to be bad.
+fn Store.forget(mut s: Store, guid: str) needs { std.sys.Fs } {
+    if s.have.remove(guid) { let _ = try std.sys.Fs.remove(s.path(guid)) }
+    if s.held == guid { s.held = "" }
+}
+
+/// Notes that file `f` is built, dropping chunks no other file needs.
+fn Store.release(mut s: Store, f: eam.manifest.File) needs { std.sys.Fs } {
+    for p in f.parts {
+        let left = s.uses.lookup(p.guid) ?? 0
+        if left <= 1 {
+            let _ = s.uses.remove(p.guid)
+            if s.have.remove(p.guid) { let _ = try std.sys.Fs.remove(s.path(p.guid)) }
+        } else {
+            s.uses.insert(p.guid.clone(), left - 1)
+        }
+    }
+}
+
+/// The next chunks to fetch, reading ahead from part `from` of file `todo[n]`.
+fn Store.ahead(s: Store, files: Vec<eam.manifest.File>, todo: Vec<u64>, n: u64, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = from
+    for t in n..todo.len() {
+        let parts = files[todo[t]].parts
+        for i in first..parts.len() {
+            if !s.have.contains(parts[i].guid) && !out.contains(parts[i].guid) { out.push(parts[i].guid.clone()) }
+            if out.len() == AT_ONCE { return out }
+        }
+        first = 0
+    }
+    out
+}
+
+/// Fetches `guids`, trying each server in turn.
+fn Store.fetch(mut s: Store, plan: Plan, move guids: Vec<str>) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Broken, std.sys.IoError } {
+    let left = move guids
+    let why = ""
+    for round in 0..ROUNDS {
+        if round > 0 { std.sys.Clock.sleep(std.time.Duration { ns: round.to_i64() * 1_000_000_000 }) }
+        let base = plan.bases[round % plan.bases.len()]
+        let urls = [plan.manifest.chunk_url(base, plan.manifest.chunks[s.index.get(g) ?? 0]) for g in left]
+        let answers = eam.api.fetch_all(urls, AT_ONCE)
+        let again: Vec<str> = []
+        for i in 0..left.len() {
+            let c = plan.manifest.chunks[s.index.get(left[i]) ?? 0]
+            match answers[i] {
+                .Ok(body) => {
+                    s.fetched += body.len()
+                    match try eam.manifest.open_chunk(body) {
+                        .Ok(bytes) => {
+                            if !c.sha1.is_empty() && eam.manifest.sha1_hex(bytes) != c.sha1 {
+                                why = "a chunk doesn't match its checksum"
+                                again.push(left[i].clone())
+                            } else {
+                                std.sys.Fs.write_atomic(s.path(left[i]), bytes)?
+                                let _ = s.have.insert(left[i].clone())
+                            }
+                        }
+                        .Err(e) => { why = e.reason.clone(); again.push(left[i].clone()) }
+                    }
+                }
+                .Err(t) => { why = t.message(); again.push(left[i].clone()) }
+            }
+        }
+        if again.is_empty() { return }
+        left = move again
+    }
+    fail Broken { why: "Some parts couldn't be downloaded. $why" }
+}
+
+// ---- Files ----------------------------------------------------------------------------------
+
+enum Built { Built, Stopped, Mismatch }
+
+/// Builds file `todo[n]` at `path`, fetching chunks as it needs them.
+fn assemble(plan: Plan, mut s: Store, todo: Vec<u64>, n: u64, path: str, ask: () -> Order, tell: |Progress| -> (), start: Progress) -> Built needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Broken, std.sys.IoError } {
+    let f = plan.manifest.files[todo[n]]
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let part = "$path$PART_SUFFIX"
+    let h = std.crypto.Sha1.new()
+    let p = start
+    {
+        let mode: u32 = if f.executable { 493 } else { 420 }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .Truncate, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for i in 0..f.parts.len() {
+            let want = f.parts[i]
+            if !s.have.contains(want.guid) {
+                if !(ask() is .Go) { return .Stopped }
+                s.fetch(plan, s.ahead(plan.manifest.files, todo, n, i))?
+                p.fetched = s.fetched
+                tell(p)
+            }
+            if s.held != want.guid {
+                s.bytes = std.sys.Fs.read(s.path(want.guid))?
+                s.held = want.guid.clone()
+            }
+            let end = std.u64.saturating_add(want.offset, want.size)
+            if end > s.bytes.len() { fail Broken { why: "${f.name} asks for more than its chunk holds" } }
+            std.sys.Fs.write_all(fd, s.bytes[want.offset..end])?
+            h.update(s.bytes[want.offset..end])
+            p.done += want.size
+        }
+    }
+    if !f.sha1.is_empty() && std.enc.hex_str(h.finish()) != f.sha1 {
+        std.sys.Fs.remove(part)?
+        return .Mismatch
+    }
+    std.sys.Fs.rename(part, path)?
+    .Built
+}
+
+/// Copies one file, keeping an existing one unless told otherwise, and then as `name.bak`.
+pub fn copy_to(from: str, to: str, overwrite: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? {
+        if !overwrite { return }
+        std.sys.Fs.rename(to, "$to.bak")?
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?
+    let _ = std.sys.Fs.copy_file(from, to)?
+}
+
+// ---- Single large files -----------------------------------------------------------------------
+
+/// Downloads `url` to `path`, going on from what is already there. `size` of `0` means unknown.
+pub fn fetch_file(url: str, token: str, path: str, size: u64, ask: () -> Order, tell: |Progress| -> ()) -> End needs { http.Client, std.sys.Fs } fails { Broken } {
+    try { stream(url, token, path, size, ask, tell)? } catch {
+        std.sys.IoError { path, kind } => fail disk(std.sys.IoError { path, kind })
+        Broken { why } => fail Broken { why }
+        http.ClientError.Request { kind, .. } => fail Broken { why: "The download broke off: $kind" }
+        http.ClientError.Response { status, .. } => fail Broken { why: "The server refused the download (status $status)" }
+    }
+}
+
+fn stream(url: str, token: str, path: str, size: u64, ask: () -> Order, tell: |Progress| -> ()) -> End needs { http.Client, std.sys.Fs } fails { Broken, std.sys.IoError, http.ClientError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let at: u64 = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+    let p = Progress { stage: .Fetching, done: at, total: size }
+    if size > 0 && at == size { tell(p); return .Done }
+    if size > 0 && at > size { at = 0 }
+    let r = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming())
+    if at > 0 { r.headers.set("Range", "bytes=$at-") ?? fail Broken { why: "Bad range" } }
+    if !token.is_empty() { r.headers.set("Authorization", "Bearer $token") ?? fail Broken { why: "Bad token" } }
+    let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(r)?)
+    defer http.Client.close_body(move body) ?? ()
+    if status != 200 && status != 206 { fail Broken { why: "The server refused the download (status $status)" } }
+    // Only `206` means the server went along with the range; `200` starts over, and appending
+    // that to the old bytes would ruin the file.
+    let resumed = status == 206 && (headers.get("Content-Range") ?? "").starts_with("bytes $at-")
+    if status == 206 && !resumed { fail Broken { why: "The server resumed at the wrong place" } }
+    if !resumed { at = 0 }
+    let fd = std.sys.Fs.open(path, if resumed { .Append } else { .Truncate })?
+    defer std.sys.Fs.close_quiet(move fd)
+    p.done = at
+    loop {
+        match ask() {
+            .Go => {}
+            .Pause => return .Paused
+            .Cancel => { std.sys.Fs.remove(path)?; return .Cancelled }
+        }
+        let c = http.Client.read_body(mut body, 1024 * 1024)?
+        std.sys.Fs.write_all(fd, c.data)?
+        p.done += c.data.len()
+        p.fetched += c.data.len()
+        tell(p)
+        if c.done { break }
+    }
+    if size > 0 && p.done != size { fail Broken { why: "The download ended after ${p.done} of $size bytes" } }
+    .Done
+}

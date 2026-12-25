@@ -1,0 +1,25 @@
+/// Version numbers as Unreal and its projects write them.
+namespace eam.version
+
+/// Compares dotted versions number by number, so `5.10` is newer than `5.9`. Text that isn't a
+/// number sorts before every number.
+pub fn compare(a: str, b: str) -> std.Ordering {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let o = part(x, i).cmp(part(y, i))
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+fn part(p: Vec<str>, i: u64) -> i64 {
+    if i >= p.len() { return 0 }
+    std.num.parse_i64(p[i]) ?? -1
+}
+
+/// The first two numbers of a version: `5.3.2` gives `5.3`.
+pub fn minor(v: str) -> str {
+    let p = v.split(".")
+    if p.len() < 2 { v.clone() } else { "${p[0]}.${p[1]}" }
+}

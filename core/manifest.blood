@@ -1,0 +1,399 @@
+/// Epic's download manifest: which files a release holds and which chunks each is built from.
+/// Reads the binary form and the older JSON form.
+namespace eam.manifest
+
+const MAGIC: u32 = 0x44BE_C00C
+const CHUNK_MAGIC: u32 = 0xB1FE_3AA2
+/// A manifest or chunk may claim any inflated size; nothing Epic ships comes near this one.
+const MAX_INFLATED: u64 = 512 * 1024 * 1024
+
+/// The bytes are not a manifest or chunk this program can read.
+@derive(Eq, Show)
+pub struct Unreadable { pub reason: str }
+
+/// One stored chunk that files are cut from.
+@derive(Eq, Show)
+pub struct Chunk {
+    /// 32 upper-case hex digits.
+    pub guid: str
+    /// Epic's rolling hash, which names the chunk on the server.
+    pub hash: u64 = 0
+    /// SHA-1 of the inflated bytes in lower-case hex; empty when the manifest has none.
+    pub sha1: str = ""
+    /// The server subfolder holding the chunk.
+    pub group: u8 = 0
+    /// How many bytes the server sends for it.
+    pub download_size: u64 = 0
+}
+
+/// A run of bytes a file takes from one chunk.
+@derive(Eq, Show)
+pub struct Part {
+    pub guid: str
+    pub offset: u64
+    pub size: u64
+}
+
+/// A file of the release.
+@derive(Eq, Show)
+pub struct File {
+    pub name: str
+    /// SHA-1 of the whole file in lower-case hex.
+    pub sha1: str = ""
+    pub executable: bool = false
+    pub parts: Vec<Part> = []
+}
+
+/// The file's size once assembled.
+pub fn File.size(f: File) -> u64 {
+    let total: u64 = 0
+    for p in f.parts { total = std.u64.saturating_add(total, p.size) }
+    total
+}
+
+/// A release: its files and the chunks they need.
+@derive(Eq, Show)
+pub struct Manifest {
+    /// The feature level, which picks the chunk folder on the server.
+    pub version: u32
+    pub app_name: str
+    pub build_version: str
+    pub chunks: Vec<Chunk> = []
+    pub files: Vec<File> = []
+}
+
+/// Bytes the server sends for the whole release.
+pub fn Manifest.download_size(m: Manifest) -> u64 {
+    let total: u64 = 0
+    for c in m.chunks { total = std.u64.saturating_add(total, c.download_size) }
+    total
+}
+
+/// Bytes the release takes on disk.
+pub fn Manifest.disk_size(m: Manifest) -> u64 {
+    let total: u64 = 0
+    for f in m.files { total = std.u64.saturating_add(total, f.size()) }
+    total
+}
+
+/// The address of chunk `c` below the distribution point `base`.
+pub fn Manifest.chunk_url(m: Manifest, base: str, c: Chunk) -> str {
+    let folder = if m.version >= 15 { "ChunksV4" } else if m.version >= 6 { "ChunksV3" } else if m.version >= 3 { "ChunksV2" } else { "Chunks" }
+    let group = if c.group < 10 { "0${c.group}" } else { "${c.group}" }
+    let root = if base.ends_with("/") { base[0..base.len() - 1] } else { base[0..base.len()] }
+    "$root/$folder/$group/${hex_u64(c.hash)}_${c.guid}.chunk"
+}
+
+/// Reports whether `name` stays inside the folder it is joined to. Manifests come from the
+/// network, so a name such as `../../.bashrc` must never reach the file system.
+pub fn is_safe_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.contains("\\") || name.contains("\0") { return false }
+    for piece in name.split("/") {
+        if piece.is_empty() || piece == "." || piece == ".." { return false }
+    }
+    true
+}
+
+/// Reads a manifest in either form.
+pub fn parse(bytes: [u8]) -> Manifest fails { Unreadable } {
+    let m = if bytes.len >= 4 && le_u32(bytes, 0) == MAGIC { parse_binary(bytes)? } else { parse_json(bytes)? }
+    let known: Set<str> = Set.new()
+    for c in m.chunks { let _ = known.insert(c.guid.clone()) }
+    for f in m.files {
+        if !is_safe_name(f.name) { fail Unreadable { reason: "unsafe file name ${f.name}" } }
+        for p in f.parts {
+            if !known.contains(p.guid) { fail Unreadable { reason: "${f.name} needs unknown chunk ${p.guid}" } }
+        }
+    }
+    m
+}
+
+// ---- Bytes ----------------------------------------------------------------------------------
+
+/// A position in little-endian bytes. Reading past the end fails.
+struct Reader { data: Vec<u8>, at: u64 = 0 }
+
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn need(r: Reader, n: u64) fails { Unreadable } {
+    if n > r.data.len() - r.at { fail Unreadable { reason: "ends early at byte ${r.at}" } }
+}
+
+priv fn take_u8(mut r: Reader) -> u8 fails { Unreadable } {
+    need(r, 1)?
+    let v = r.data[r.at]
+    r.at += 1
+    v
+}
+
+priv fn take_u32(mut r: Reader) -> u32 fails { Unreadable } {
+    need(r, 4)?
+    let v = le_u32(r.data, r.at)
+    r.at += 4
+    v
+}
+
+priv fn take_u64(mut r: Reader) -> u64 fails { Unreadable } {
+    let lo = take_u32(mut r)?.to_u64()
+    let hi = take_u32(mut r)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn take_hex(mut r: Reader, n: u64) -> str fails { Unreadable } {
+    need(r, n)?
+    let s = std.enc.hex_str(r.data[r.at..r.at + n])
+    r.at += n
+    s
+}
+
+/// A chunk id: four 32-bit words, each printed as eight digits.
+priv fn take_guid(mut r: Reader) -> str fails { Unreadable } {
+    let s = ""
+    for _ in 0..4 { push_hex(mut s, take_u32(mut r)?.to_u64(), 8) }
+    s
+}
+
+/// A count of items that each take at least `min` bytes, so a damaged count can't ask for
+/// more memory than the bytes left could fill.
+priv fn take_count(mut r: Reader, min: u64) -> u64 fails { Unreadable } {
+    let n = take_u32(mut r)?.to_u64()
+    if n > (r.data.len() - r.at) / min { fail Unreadable { reason: "count $n is larger than the data" } }
+    n
+}
+
+/// Unreal's `FString`: a length counting the final NUL, negative when the text is UTF-16.
+priv fn take_fstring(mut r: Reader) -> str fails { Unreadable } {
+    let raw = take_u32(mut r)?
+    if raw == 0 { return "" }
+    if raw < 0x8000_0000 {
+        let n = raw.to_u64()
+        need(r, n)?
+        let s = std.text.from_utf8_slice(r.data[r.at..r.at + n - 1]) ?? fail Unreadable { reason: "text is not UTF-8" }
+        r.at += n
+        return s
+    }
+    let units = 0x1_0000_0000u64 - raw.to_u64()
+    need(r, units * 2)?
+    let wide: Vec<u16> = []
+    for i in 0..units - 1 { wide.push(r.data[r.at + 2 * i].to_u16() | (r.data[r.at + 2 * i + 1].to_u16() << 8)) }
+    r.at += units * 2
+    utf16(wide)
+}
+
+priv fn utf16(units: [u16]) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < units.len {
+        let u = units[i].to_u32()
+        i += 1
+        if u >= 0xD800 && u < 0xDC00 && i < units.len && units[i] >= 0xDC00 && units[i] < 0xE000 {
+            std.text.push_char(mut s, std.text.Char(0x10000 + ((u - 0xD800) << 10) + (units[i].to_u32() - 0xDC00)))
+            i += 1
+        } else if u >= 0xD800 && u < 0xE000 {
+            std.text.push_char(mut s, 0xFFFD)
+        } else {
+            std.text.push_char(mut s, std.text.Char(u))
+        }
+    }
+    s
+}
+
+priv fn push_hex(mut s: str, v: u64, digits: u64) {
+    for i in 0..digits {
+        let d = (v >> (4 * (digits - 1 - i)).to_u32()) & 15
+        std.text.push_char(mut s, std.text.Char((if d < 10 { 48 + d } else { 55 + d }).to_u32()))
+    }
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let s = ""
+    push_hex(mut s, v, 16)
+    s
+}
+
+/// SHA-1 of `bytes` in lower-case hex, the form this program compares hashes in.
+pub fn sha1_hex(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha1(bytes)) }
+
+priv fn inflate(bytes: [u8]) -> Vec<u8> fails { Unreadable } {
+    std.compress.deflate.inflate_zlib(bytes, .{ max_out: MAX_INFLATED }) ?? fail Unreadable { reason: "compressed data is damaged" }
+}
+
+// ---- Binary form ----------------------------------------------------------------------------
+
+priv fn parse_binary(bytes: [u8]) -> Manifest fails { Unreadable } {
+    let h = Reader { data: bytes.to_vec() }
+    let _ = take_u32(mut h)?
+    let header_size = take_u32(mut h)?.to_u64()
+    let _ = take_u64(mut h)?
+    let sha1 = take_hex(mut h, 20)?
+    let stored = take_u8(mut h)?
+    let _ = take_u32(mut h)?
+    if header_size < h.at || header_size > h.data.len() { fail Unreadable { reason: "header size $header_size is wrong" } }
+    if stored & 2 != 0 { fail Unreadable { reason: "the manifest is encrypted" } }
+    let body = if stored & 1 != 0 { inflate(h.data[header_size..])? } else { h.data[header_size..].to_vec() }
+    if sha1_hex(body) != sha1 { fail Unreadable { reason: "the manifest's checksum doesn't match" } }
+
+    let r = Reader { data: move body }
+    let meta_end = take_u32(mut r)?.to_u64()
+    let _ = take_u8(mut r)?
+    let version = take_u32(mut r)?
+    let _ = take_u8(mut r)?
+    let _ = take_u32(mut r)?
+    let app_name = take_fstring(mut r)?
+    let build_version = take_fstring(mut r)?
+    // The launch and prerequisite fields that follow don't matter to a download.
+    seek(mut r, meta_end)?
+    let chunks = take_chunks(mut r)?
+    let files = take_files(mut r)?
+    Manifest { version, app_name, build_version, chunks, files }
+}
+
+priv fn seek(mut r: Reader, to: u64) fails { Unreadable } {
+    if to < r.at || to > r.data.len() { fail Unreadable { reason: "section size is wrong at byte ${r.at}" } }
+    r.at = to
+}
+
+priv fn take_chunks(mut r: Reader) -> Vec<Chunk> fails { Unreadable } {
+    let start = r.at
+    let end = std.u64.saturating_add(start, take_u32(mut r)?.to_u64())
+    let _ = take_u8(mut r)?
+    let n = take_count(mut r, 57)?
+    let chunks: Vec<Chunk> = []
+    for _ in 0..n { chunks.push(Chunk { guid: take_guid(mut r)? }) }
+    for i in 0..n { chunks[i].hash = take_u64(mut r)? }
+    for i in 0..n { chunks[i].sha1 = take_hex(mut r, 20)? }
+    for i in 0..n { chunks[i].group = take_u8(mut r)? }
+    for _ in 0..n { let _ = take_u32(mut r)? }
+    for i in 0..n { chunks[i].download_size = take_u64(mut r)? }
+    seek(mut r, end)?
+    chunks
+}
+
+priv fn take_files(mut r: Reader) -> Vec<File> fails { Unreadable } {
+    let start = r.at
+    let end = std.u64.saturating_add(start, take_u32(mut r)?.to_u64())
+    let _ = take_u8(mut r)?
+    let n = take_count(mut r, 37)?
+    let files: Vec<File> = []
+    for _ in 0..n { files.push(File { name: take_fstring(mut r)? }) }
+    for _ in 0..n { let _ = take_fstring(mut r)? }
+    for i in 0..n { files[i].sha1 = take_hex(mut r, 20)? }
+    for i in 0..n { files[i].executable = take_u8(mut r)? & 4 != 0 }
+    for _ in 0..n {
+        let tags = take_count(mut r, 4)?
+        for _ in 0..tags { let _ = take_fstring(mut r)? }
+    }
+    for i in 0..n {
+        let parts = take_count(mut r, 28)?
+        for _ in 0..parts {
+            let from = r.at
+            let size = take_u32(mut r)?.to_u64()
+            let guid = take_guid(mut r)?
+            let offset = take_u32(mut r)?.to_u64()
+            let bytes = take_u32(mut r)?.to_u64()
+            files[i].parts.push(Part { guid, offset, size: bytes })
+            seek(mut r, from + size)?
+        }
+    }
+    // Later versions append MD5, MIME types and SHA-256, which nothing here reads.
+    seek(mut r, end)?
+    files
+}
+
+// ---- JSON form ------------------------------------------------------------------------------
+
+/// Epic's JSON writes numbers as three decimal digits per byte, lowest byte first.
+pub fn blob_number(s: str) -> u64 fails { Unreadable } {
+    if s.len() % 3 != 0 || s.len() > 24 { fail Unreadable { reason: "bad number $s" } }
+    let out: u64 = 0
+    for i in 0..s.len() / 3 {
+        let b = std.num.parse_u64(s[3 * i..3 * i + 3]) ?? fail Unreadable { reason: "bad number $s" }
+        if b > 255 { fail Unreadable { reason: "bad number $s" } }
+        out = out | (b << (8 * i).to_u32())
+    }
+    out
+}
+
+/// The same encoding for a hash, giving lower-case hex.
+pub fn blob_hex(s: str) -> str fails { Unreadable } {
+    if s.len() % 3 != 0 { fail Unreadable { reason: "bad hash $s" } }
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() / 3 {
+        let b = std.num.parse_u64(s[3 * i..3 * i + 3]) ?? fail Unreadable { reason: "bad hash $s" }
+        if b > 255 { fail Unreadable { reason: "bad hash $s" } }
+        bytes.push(b.to_u8())
+    }
+    std.enc.hex_str(bytes)
+}
+
+priv fn parse_json(bytes: [u8]) -> Manifest fails { Unreadable } {
+    try { read_json(std.json.Cursor.new(bytes))? } catch {
+        Unreadable { reason } => fail Unreadable { reason }
+        std.json.Bad { .. } => fail Unreadable { reason: "neither a binary nor a JSON manifest" }
+    }
+}
+
+priv fn read_json(root: std.json.Cursor) -> Manifest fails { Unreadable, std.json.Bad } {
+    let hashes = root.field("ChunkHashList")?
+    let shas = root.opt_field("ChunkShaList")?
+    let groups = root.opt_field("DataGroupList")?
+    let sizes = root.opt_field("ChunkFilesizeList")?
+    let chunks: Vec<Chunk> = []
+    while hashes.next_field()? is .Some(f) {
+        let guid = std.text.from_utf8_slice(f.key_raw) ?? fail Unreadable { reason: "chunk id is not text" }
+        let c = Chunk { guid: guid.clone(), hash: blob_number(f.value.as_str()?)? }
+        if shas is .Some(s) { c.sha1 = std.text.ascii_lower_str(s.str_or(guid, "")?) }
+        if groups is .Some(g) { c.group = (blob_number(g.str_or(guid, "000")?)? & 255).to_u8() }
+        if sizes is .Some(z) { c.download_size = blob_number(z.str_or(guid, "")?)? }
+        chunks.push(move c)
+    }
+    let files: Vec<File> = []
+    let list = root.field("FileManifestList")?
+    while list.next_elem()? is .Some(f) {
+        let file = File {
+            name: f.field("Filename")?.as_str()?
+            sha1: blob_hex(f.str_or("FileHash", "")?)?
+            executable: f.bool_or("bIsUnixExecutable", false)?
+        }
+        let parts = f.field("FileChunkParts")?
+        while parts.next_elem()? is .Some(p) {
+            file.parts.push(Part {
+                guid: p.field("Guid")?.as_str()?
+                offset: blob_number(p.field("Offset")?.as_str()?)?
+                size: blob_number(p.field("Size")?.as_str()?)?
+            })
+        }
+        files.push(move file)
+    }
+    Manifest {
+        version: (blob_number(root.str_or("ManifestFileVersion", "")?)? & 0xFFFF_FFFF).to_u32()
+        app_name: root.str_or("AppNameString", "")?
+        build_version: root.str_or("BuildVersionString", "")?
+        chunks
+        files
+    }
+}
+
+// ---- Chunk files ----------------------------------------------------------------------------
+
+/// Unpacks a downloaded chunk file and checks it against the hash the chunk itself carries.
+pub fn open_chunk(bytes: [u8]) -> Vec<u8> fails { Unreadable } {
+    let r = Reader { data: bytes.to_vec() }
+    if take_u32(mut r)? != CHUNK_MAGIC { fail Unreadable { reason: "not a chunk file" } }
+    let version = take_u32(mut r)?
+    let header_size = take_u32(mut r)?.to_u64()
+    let _ = take_u32(mut r)?
+    let _ = take_guid(mut r)?
+    let _ = take_u64(mut r)?
+    let stored = take_u8(mut r)?
+    let sha1 = if version >= 2 { take_hex(mut r, 20)? } else { "" }
+    let hash_type = if version >= 2 { take_u8(mut r)? } else { 0u8 }
+    if header_size < r.at || header_size > r.data.len() { fail Unreadable { reason: "chunk header size $header_size is wrong" } }
+    if stored & 2 != 0 { fail Unreadable { reason: "the chunk is encrypted" } }
+    let data = if stored & 1 != 0 { inflate(r.data[header_size..])? } else { r.data[header_size..].to_vec() }
+    // Bit 1 of the hash type says the SHA-1 is filled in; older chunks carry only a rolling hash.
+    if hash_type & 2 != 0 && sha1_hex(data) != sha1 { fail Unreadable { reason: "the chunk's checksum doesn't match" } }
+    data
+}

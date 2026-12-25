@@ -1,0 +1,361 @@
+/// What the user owns, from the Epic store and from Fab, in one shape.
+namespace eam.library
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Asset, Plugin, Project, Game, Engine, Other }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Asset => "Asset"
+        .Plugin => "Plugin"
+        .Project => "Project"
+        .Game => "Game"
+        .Engine => "Engine"
+        .Other => "Other"
+    }
+}
+
+/// Which service an item is downloaded through.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Origin { Store, Fab }
+
+/// One downloadable version of an item.
+@derive(Eq, Show, std.Json)
+pub struct Release {
+    /// The app name in the store, or the artifact id on Fab. Also the vault folder's name.
+    pub id: str
+    pub title: str = ""
+    /// Engine versions it works with, such as `5.3`.
+    pub engines: Vec<str> = []
+    pub platforms: Vec<str> = []
+    /// RFC 3339, which sorts as text.
+    pub added: str = ""
+    pub note: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub id: str
+    /// What Epic calls the namespace.
+    pub catalog: str
+    pub origin: Origin = .Store
+    pub kind: Kind = .Other
+    pub title: str = ""
+    pub description: str = ""
+    pub developer: str = ""
+    pub categories: Vec<str> = []
+    pub image: str = ""
+    pub updated: str = ""
+    /// Newest first.
+    pub releases: Vec<Release> = []
+    /// Changes when the store has a newer build, so a cached copy knows it is stale.
+    pub stamp: str = ""
+}
+
+/// The newest release date, or nothing when there is no release.
+pub fn Item.released(i: Item) -> str {
+    if i.releases.is_empty() { "" } else { i.releases[0].added.clone() }
+}
+
+/// Every engine version some release supports, newest first.
+pub fn Item.engines(i: Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in i.releases {
+        for e in r.engines { if !out.contains(e) { out.push(e.clone()) } }
+    }
+    out.sort_by { a, b => eam.version.compare(b, a) }
+    out
+}
+
+/// The newest release that supports engine `version`.
+pub fn Item.release_for(i: Item, version: str) -> Option<Release> {
+    for r in i.releases {
+        if r.engines.contains(version) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// An entry of the store's asset list: what is owned, without any description.
+@derive(Eq, Show)
+pub struct Owned {
+    pub id: str
+    /// What Epic calls the namespace.
+    pub catalog: str
+    pub app_name: str
+    pub build: str
+}
+
+pub fn parse_owned(body: str) -> Vec<Owned> fails { std.json.Bad } {
+    let out: Vec<Owned> = []
+    for e in eam.json.entries(std.json.Value.parse(body)?) {
+        let id = eam.json.text(e, "catalogItemId")
+        if id.is_empty() { continue }
+        out.push(Owned { id, catalog: eam.json.text(e, "namespace"), app_name: eam.json.text(e, "appName"), build: eam.json.text(e, "buildVersion") })
+    }
+    out
+}
+
+/// Catalog ids in `owned`, once each, with a stamp made of all their builds.
+pub fn stamps(owned: Vec<Owned>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for o in owned {
+        let sofar = out.get_cloned(o.id) ?? ""
+        out.insert(o.id.clone(), "$sofar${o.app_name}=${o.build};")
+    }
+    out
+}
+
+/// Reads the catalog's answer about item `id`.
+pub fn parse_catalog(body: str, id: str) -> Option<Item> fails { std.json.Bad } {
+    let v = eam.json.child(std.json.Value.parse(body)?, id)
+    if !v.is_object() { return .None }
+    let categories = [eam.json.text(c, "path") for c in eam.json.list(v, "categories")]
+    let image = ""
+    for k in eam.json.list(v, "keyImages") {
+        let t = std.text.ascii_lower_str(eam.json.text(k, "type"))
+        if t == "thumbnail" || t == "dieselgamebox" { image = eam.json.text(k, "url"); break }
+    }
+    let releases: Vec<Release> = []
+    for r in eam.json.list(v, "releaseInfo") {
+        let app = eam.json.text(r, "appId")
+        if app.is_empty() { continue }
+        releases.push(Release {
+            id: app
+            title: eam.json.text(r, "versionTitle")
+            engines: [short_engine(e) for e in eam.json.texts(r, "compatibleApps")]
+            platforms: eam.json.texts(r, "platform")
+            added: eam.json.text(r, "dateAdded")
+            note: eam.json.text(r, "releaseNote")
+        })
+    }
+    releases.sort_by { a, b => b.added.cmp(a.added) }
+    .Some(Item {
+        id: id.clone()
+        catalog: eam.json.text(v, "namespace")
+        origin: .Store
+        kind: kind_of(categories)
+        title: eam.json.text(v, "title")
+        description: plain_text(first_of(eam.json.text(v, "longDescription"), eam.json.text(v, "description")))
+        developer: eam.json.text(v, "developer")
+        categories
+        image
+        updated: eam.json.text(v, "lastModifiedDate")
+        releases
+    })
+}
+
+/// The store names engines `UE_5.3`; Fab does too, but not everywhere.
+fn short_engine(s: str) -> str { if s.starts_with("UE_") { s[3..].clone() } else { s.clone() } }
+
+fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+fn kind_of(categories: Vec<str>) -> Kind {
+    for c in categories {
+        match c {
+            "assets" => return .Asset
+            "plugins" => return .Plugin
+            "projects" => return .Project
+            "games" => return .Game
+            "engines" => return .Engine
+            _ => {}
+        }
+    }
+    .Other
+}
+
+/// A page of a Fab listing with the cursor of the next one.
+@derive(Eq, Show)
+pub struct Page { pub items: Vec<Item>, pub next: Option<str> }
+
+pub fn parse_fab_library(body: str) -> Page fails { std.json.Bad } {
+    let v = std.json.Value.parse(body)?
+    let items: Vec<Item> = []
+    for a in eam.json.list(v, "results") {
+        let categories = [fab_name(c) for c in eam.json.list(a, "categories")]
+        let method = std.text.ascii_lower_str(eam.json.text(a, "distributionMethod"))
+        let releases: Vec<Release> = []
+        for p in eam.json.list(a, "projectVersions") {
+            releases.push(Release {
+                id: eam.json.text(p, "artifactId")
+                engines: [short_engine(e) for e in eam.json.texts(p, "engineVersions")]
+                platforms: eam.json.texts(p, "targetPlatforms")
+            })
+        }
+        releases.reverse()
+        let kind: Kind = if method.contains("project") { .Project } else if method.contains("plugin") { .Plugin } else { .Asset }
+        items.push(Item {
+            id: eam.json.text(a, "assetId")
+            catalog: eam.json.text(a, "assetNamespace")
+            origin: .Fab
+            kind
+            title: eam.json.text(a, "title")
+            description: plain_text(eam.json.text(a, "description"))
+            categories
+            image: best_image(eam.json.list(a, "images"))
+            releases
+        })
+    }
+    Page { items, next: cursor(v) }
+}
+
+fn cursor(v: std.json.Value) -> Option<str> {
+    let next = eam.json.text(eam.json.child(v, "cursors"), "next")
+    if next.is_empty() { .None } else { .Some(next) }
+}
+
+fn fab_name(c: std.json.Value) -> str { first_of(eam.json.text(c, "name"), eam.json.text(c, "id")) }
+
+/// The smallest picture still wide enough for a tile on a high-density screen, else the widest.
+fn best_image(images: Vec<std.json.Value>) -> str {
+    let url = ""
+    let best: u64 = 0
+    for i in images {
+        let w = std.num.parse_u64(eam.json.text(i, "width")) ?? eam.json.number(i, "width")
+        let better = if best >= 320 { w >= 320 && w < best } else { w > best }
+        if better || url.is_empty() { url = eam.json.text(i, "url"); best = w }
+    }
+    url
+}
+
+// ---- Fab's public catalogue -------------------------------------------------------------------
+
+/// A listing on Fab, owned or not.
+@derive(Eq, Show)
+pub struct Listing {
+    pub uid: str
+    pub title: str
+    pub seller: str = ""
+    pub category: str = ""
+    pub image: str = ""
+    pub price: str = ""
+    pub free: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ListingPage { pub items: Vec<Listing>, pub next: Option<str>, pub total: u64 = 0 }
+
+pub fn parse_listings(body: str) -> ListingPage fails { std.json.Bad } {
+    let v = std.json.Value.parse(body)?
+    let items: Vec<Listing> = []
+    for l in eam.json.list(v, "results") {
+        let thumbs = eam.json.list(l, "thumbnails")
+        let image = ""
+        if !thumbs.is_empty() {
+            image = best_image(eam.json.list(thumbs[0], "images"))
+            if image.is_empty() { image = eam.json.text(thumbs[0], "mediaUrl") }
+        }
+        items.push(Listing {
+            uid: eam.json.text(l, "uid")
+            title: eam.json.text(l, "title")
+            seller: eam.json.text(eam.json.child(l, "user"), "sellerName")
+            category: eam.json.text(eam.json.child(l, "category"), "name")
+            image
+            price: price_label(l)
+            free: eam.json.flag(l, "isFree") || price_label(l) == "Free"
+        })
+    }
+    ListingPage { items, next: cursor(v), total: eam.json.number(v, "count") }
+}
+
+/// `Free`, a price such as `$19.99` or `19.99 EUR`, or where to find it.
+fn price_label(l: std.json.Value) -> str {
+    if eam.json.flag(l, "isFree") { return "Free" }
+    let p = eam.json.child(l, "startingPrice")
+    let amount: Option<f64> = match p.get_view("discountedPrice") {
+        .Some(d) => d.as_f64()
+        .None => .None
+    }
+    if amount is .None {
+        amount = match p.get_view("price") {
+            .Some(d) => d.as_f64()
+            .None => .None
+        }
+    }
+    let .Some(a) = amount else { return "See Fab" }
+    let cents = (a * 100.0 + 0.5).to_u64()
+    let rest = cents % 100
+    let pad = if rest < 10 { "0" } else { "" }
+    if cents == 0 { return "Free" }
+    let price = "${cents / 100}.$pad$rest"
+    // Search results leave the currency out; they are priced in US dollars.
+    let currency = eam.json.text(p, "currencyCode")
+    if currency.is_empty() || currency == "USD" { "$$$price" } else { "$price $currency" }
+}
+
+// ---- Looking through the library ----------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortBy { Name, Updated, Released }
+
+/// What the library page shows.
+@derive(Eq, Show)
+pub struct Filter {
+    pub search: str = ""
+    /// A category expression; empty shows everything.
+    pub category: str = ""
+    pub sort: SortBy = .Name
+    pub descending: bool = false
+}
+
+/// Positions in `items` that pass `f`, in display order. `special` answers for the names
+/// `downloaded` and `favorites`, which depend on this computer rather than on the item.
+pub fn select(items: Vec<Item>, f: Filter, special: |Item, str| -> bool) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(f.search.trim())
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        if !want.is_empty() && !std.text.ascii_lower_str(it.title).contains(want) && !std.text.ascii_lower_str(it.developer).contains(want) { continue }
+        let ok = f.category.is_empty() || eam.category.matches(f.category) { name =>
+            if name == "downloaded" || name == "favorites" { special(it, name) } else { in_category(it, name) }
+        }
+        if ok { out.push(i) }
+    }
+    let lower = [std.text.ascii_lower_str(it.title) for it in items]
+    out.sort_by { a, b =>
+        let o = match f.sort {
+            .Name => lower[a].cmp(lower[b])
+            .Updated => items[a].updated.cmp(items[b].updated)
+            .Released => items[a].released().cmp(items[b].released())
+        }
+        let o2 = if o is .Equal { lower[a].cmp(lower[b]) } else if f.descending { o.reverse() } else { o }
+        o2
+    }
+    out
+}
+
+fn in_category(it: Item, name: str) -> bool {
+    let kind = "${std.text.ascii_lower_str(it.kind.label())}s"
+    if kind == std.text.ascii_lower_str(name) { return true }
+    for c in it.categories { if eam.category.path_in(c, name) { return true } }
+    false
+}
+
+/// Strips HTML tags and entities from a description, keeping paragraph breaks.
+pub fn plain_text(html: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < html.len() {
+        let b = html.byte(i)
+        if b == 60u8 {
+            out.push(html[from..i])
+            let end = i
+            while end < html.len() && html.byte(end) != 62u8 { end += 1 }
+            let tag = std.text.ascii_lower_str(html[i..end].clone())
+            if tag.starts_with("<br") || tag.starts_with("</p") || tag.starts_with("</li") || tag.starts_with("</h") { out.push("\n") }
+            if tag == "<li" { out.push("• ") }
+            i = if end < html.len() { end + 1 } else { end }
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(html[from..])
+    out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    let lines: Vec<str> = []
+    for l in out.lines() {
+        let t = l.trim()
+        if !t.is_empty() { lines.push(t.clone()) }
+    }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,50 @@
+namespace eam.category
+
+fn check(expr: str, cats: Vec<str>) -> bool {
+    matches(expr) { name => cats.contains(name) }
+}
+
+test "single names and negation" {
+    assert check("assets", ["assets"])
+    assert !check("games", ["assets"])
+    assert check("!games", ["assets"])
+    assert !check("!assets", ["assets"])
+}
+
+test "and" {
+    assert check("assets&plugins", ["assets", "plugins"])
+    assert !check("games&plugins", ["plugins"])
+    assert !check("assets&games", ["assets"])
+    assert check("assets&!games", ["assets"])
+    assert !check("assets&!games", ["assets", "games"])
+    assert check("a&b&c", ["a", "b", "c"])
+    assert !check("a&b&c", ["a", "b"])
+}
+
+test "or" {
+    assert check("assets|games", ["assets"])
+    assert check("assets|games", ["games"])
+    assert !check("assets|games", ["plugins"])
+    assert check("a|b|c", ["c"])
+}
+
+test "operators group to the right, as in the original" {
+    // `a && (b || c)`, not `(a && b) || c`: the two differ when only `c` holds.
+    assert !check("a&b|c", ["c"])
+    assert check("a&b|c", ["a", "c"])
+    assert check("a|b&c", ["a"])
+}
+
+test "edge cases" {
+    assert !check("", ["anything"])
+    assert check("!", ["anything"])
+    assert check("!!a", ["a"])
+    assert !check("assets&", ["assets"])
+    assert !check("&assets", ["assets"])
+}
+
+test "category paths" {
+    assert path_in("assets/Environments", "environments")
+    assert path_in("Assets", "assets")
+    assert !path_in("projects", "assets")
+}
