@@ -57,14 +57,23 @@ fn unix_secs(s: str) -> i64 {
     t.ns / 1_000_000_000
 }
 
+/// Where Epic asks for the agreements an account still has to accept.
+pub const TERMS_URL: str = "https://onlineservices.epicgames.com/en-US/services/terms/agreements"
+
+/// Reports whether what the user pasted is Epic's page without a code: it wants something done
+/// first, nearly always its terms accepted.
+pub fn is_held_up(text: str) -> bool {
+    let v = std.json.Value.parse(text.trim()) ?? return false
+    v.is_object() && eam.json.text(v, "authorizationCode").is_empty()
+}
+
 /// Finds the authorization code in what the user pasted: the bare code, or the whole JSON
 /// answer the sign-in page shows.
 pub fn code_from_paste(text: str) -> Option<str> {
     let t = text.trim().clone()
     let code = if t.starts_with("{") {
         let v = std.json.Value.parse(t) ?? return .None
-        let c = eam.json.text(v, "authorizationCode")
-        if c.is_empty() { eam.json.text(v, "sid") } else { c }
+        eam.json.text(v, "authorizationCode")
     } else { t }
     if code.is_empty() || code.len() > 200 { return .None }
     for i in 0..code.len() {

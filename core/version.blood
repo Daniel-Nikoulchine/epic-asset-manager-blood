@@ -18,6 +18,12 @@ fn part(p: Vec<str>, i: u64) -> i64 {
     std.num.parse_i64(p[i]) ?? -1
 }
 
+/// Reports whether `v` is nothing but numbers and dots.
+pub fn is_plain(v: str) -> bool {
+    for p in v.split(".") { let _ = std.num.parse_u64(p) ?? return false }
+    true
+}
+
 /// The first two numbers of a version: `5.3.2` gives `5.3`.
 pub fn minor(v: str) -> str {
     let p = v.split(".")

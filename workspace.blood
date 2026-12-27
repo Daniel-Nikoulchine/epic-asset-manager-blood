@@ -2,7 +2,8 @@
 /// `pkg` holds Blood's own UI packages, copied there by `setup.sh`.
 Workspace {
     members: [
-        "core", "desktop", "pkg/abi", "pkg/verify", "pkg/ui", "pkg/ui/app", "pkg/ui/authority",
+        "core", "desktop", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/verify",
+        "pkg/ui", "pkg/ui/app", "pkg/ui/authority",
         "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
     ]
     grants: [
@@ -10,5 +11,5 @@ Workspace {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    toolchain: "0.0.23"
+    toolchain: "0.0.25"
 }

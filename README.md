@@ -1,12 +1,12 @@
 # Epic Asset Manager, in Blood
 
 A rewrite of [Epic Asset Manager](https://github.com/AchetaGames/Epic-Asset-Manager) (Rust, GTK 4)
-in [Blood](https://github.com/anomalyco/blood) 0.0.23. It lists the Unreal Engine assets you own on
+in [Blood](https://github.com/anomalyco/blood) 0.0.25. It lists the Unreal Engine assets you own on
 Epic and Fab, downloads them, puts them into projects, and manages engines and projects on Linux.
 
 ## Build
 
-Needs Blood 0.0.23, clang, curl, unzip, git, Wayland and Vulkan. The program itself also calls
+Needs Blood 0.0.25, clang, curl, unzip, git, Wayland and Vulkan. The program itself also calls
 `secret-tool` (keyring), `unzip`, `tar`, `xdg-open`, and `zenity` or `kdialog` for choosing folders.
 
     ./build.sh            # fetches what is missing, then builds build/epic-asset-manager

@@ -65,3 +65,48 @@ test "descriptions with broken HTML" {
     assert plain_text("a <b>c</b><br/>d") == "a c\nd"
     assert plain_text("&amp;lt;") == "&lt;"
 }
+
+test "a product listed by the store and by Fab is one item" {
+    let old = Item { id: "a", catalog: "ue", title: "Post-Soviet Village", kind: .Other, developer: "Ann", releases: [Release { id: "v1", engines: ["4.27"], added: "2021" }] }
+    let other = item("Other", ["assets"], "2022")
+    let twin = Item { id: "b", catalog: "ns", title: "Slavic Village", kind: .Asset, releases: [Release { id: "v2", engines: ["5.3"], added: "2023" }] }
+    let fab = Item { id: "c", catalog: "ns", origin: .Fab, title: "Slavic Village", kind: .Asset, image: "wide", releases: [Release { id: "v3", engines: ["5.10"] }, Release { id: "v2", engines: ["5.3", "5.4"] }, Release { id: "v1", engines: ["4.27"] }] }
+    // Only Fab's entry ties the first two together.
+    let all = merged([old, other.clone(), twin, fab])
+    assert all.len() == 2
+    let m = all[0].clone()
+    assert m.id == "a" && m.twins == ["b", "c"]
+    assert m.title == "Slavic Village" && m.developer == "Ann" && m.image == "wide" && m.kind is .Asset
+    assert [r.id.clone() for r in m.releases] == ["v3", "v2", "v1"]
+    assert m.releases[1].engines == ["5.3", "5.4"] && m.releases[1].added == "2023"
+    assert m.released() == "2023"
+    let bought = m.sold_as(m.releases[2])
+    assert bought.id == "c" && bought.catalog == "ns" && bought.origin is .Fab
+    assert all[1] == other
+    assert merged(all) == all
+}
+
+test "a release only the store has is still asked for there" {
+    let store = Item { id: "a", catalog: "ue", releases: [Release { id: "v1" }, Release { id: "v0", engines: ["4.20"] }] }
+    let fab = Item { id: "c", catalog: "ns", origin: .Fab, releases: [Release { id: "v1" }] }
+    let m = merged([store, fab])[0].clone()
+    for r in m.releases { assert m.sold_as(r).id == (if r.id == "v0" { "a" } else { "c" }) }
+}
+
+test "same title and no release in common stay apart" {
+    assert merged([item("Unreal Engine", ["engines"], ""), item("Unreal Engine", ["engines"], "")]).len() == 2
+}
+
+test "items cached by an older version still load" {
+    let i = std.json.decode<Item>(r#"{"id":"a","catalog":"ue","origin":"Store","kind":"Asset","title":"T","releases":[{"id":"v1","engines":["5.3"]}]}"#)?
+    assert i.releases[0].source is .None && i.twins.is_empty()
+}
+
+test "store release details survive a Fab entry arriving first" {
+    let fab = Item { id: "f", catalog: "ns", origin: .Fab, releases: [Release { id: "v1" }] }
+    let store = Item { id: "s", catalog: "ue", releases: [Release { id: "v1", added: "2025", note: "Fixes", platforms: ["Win64"] }] }
+    let m = merged([fab, store])[0].clone()
+    assert m.released() == "2025" && m.releases[0].note == "Fixes"
+    assert m.releases[0].platforms == ["Win64"]
+    assert m.sold_as(m.releases[0]).origin is .Fab
+}

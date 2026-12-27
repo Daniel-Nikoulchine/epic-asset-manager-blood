@@ -9,7 +9,15 @@ const PICTURES: u64 = 300
 pub fn main() -> u8 {
     provide { http.Client.Host, ui.WindowHost } {
         let places = eam.settings.places()
-        let state = State.start(eam.settings.load(places))
+        let state = match move try eam.settings.load(places) {
+            .Ok(settings) => State.start(move settings)
+            .Err(e) => {
+                let fallback = State.start(eam.settings.defaults(places))
+                fallback.settings_read_only = true
+                fallback.note("Couldn't back up the damaged settings. Changes won't be saved. $e", true)
+                fallback
+            }
+        }
         for a in std.os.args() { let name = link_name(a); if !name.is_empty() { state.link = name } }
         run(mut state, places)
     }
@@ -85,7 +93,7 @@ fn window(mut state: State, places: eam.settings.Places, jobs: std.sync.Channel<
             next_renewal = wall + 60_000_000_000
             if state.session is .Some(s) && !(s.next_step(wall / 1_000_000_000) is .Verify) { state.job(.Renew) }
         }
-        if state.unsaved {
+        if state.unsaved && !state.settings_read_only {
             state.unsaved = false
             match try eam.settings.save(places, state.settings) {
                 .Ok(_) => {}

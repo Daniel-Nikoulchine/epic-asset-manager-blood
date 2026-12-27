@@ -60,7 +60,7 @@ pub fn install(plan: Plan, ask: () -> Order, tell: |Progress| -> ()) -> End need
     let dir = std.path.join(plan.vault, plan.release)
     let temp = std.path.join(plan.temp, plan.release)
     try { build(plan, dir, temp, ask, tell)? } catch {
-        std.sys.IoError { path, kind } => fail disk(std.sys.IoError { path, kind })
+        std.sys.IoError { path: file, kind } => fail disk(std.sys.IoError { path: file, kind })
         Broken { why } => fail Broken { why }
     }
 }
@@ -100,11 +100,11 @@ fn build(plan: Plan, dir: str, temp: str, ask: () -> Order, tell: |Progress| -> 
                     attempt += 1
                     if attempt == 2 { fail Broken { why: "${f.name} doesn't match its checksum" } }
                     // One of its chunks is bad on disk; fetch them all again.
-                    for part in f.parts { s.forget(part.guid) }
+                    for part in f.parts { s.forget(part.guid)? }
                 }
             }
         }
-        s.release(f)
+        s.release(f)?
         p.done += f.size()
         p.fetched = s.fetched
         tell(p)
@@ -184,19 +184,27 @@ fn Store.open(plan: Plan, dir: str, todo: Vec<u64>) -> Store needs { std.sys.Fs 
 
 fn Store.path(s: Store, guid: str) -> str { std.path.join(s.dir, guid) }
 
+/// Cancellation and retries may already have removed a temporary file.
+pub fn remove_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(e) => if !(e.kind is .NotFound) { fail e }
+    }
+}
+
 /// Drops a chunk that turned out to be bad.
-fn Store.forget(mut s: Store, guid: str) needs { std.sys.Fs } {
-    if s.have.remove(guid) { let _ = try std.sys.Fs.remove(s.path(guid)) }
+fn Store.forget(mut s: Store, guid: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.have.remove(guid) { remove_if_present(s.path(guid))? }
     if s.held == guid { s.held = "" }
 }
 
 /// Notes that file `f` is built, dropping chunks no other file needs.
-fn Store.release(mut s: Store, f: eam.manifest.File) needs { std.sys.Fs } {
+fn Store.release(mut s: Store, f: eam.manifest.File) needs { std.sys.Fs } fails { std.sys.IoError } {
     for p in f.parts {
         let left = s.uses.lookup(p.guid) ?? 0
         if left <= 1 {
             let _ = s.uses.remove(p.guid)
-            if s.have.remove(p.guid) { let _ = try std.sys.Fs.remove(s.path(p.guid)) }
+            s.forget(p.guid)?
         } else {
             s.uses.insert(p.guid.clone(), left - 1)
         }
@@ -257,6 +265,7 @@ fn Store.fetch(mut s: Store, plan: Plan, move guids: Vec<str>) needs { http.Clie
 
 // ---- Files ----------------------------------------------------------------------------------
 
+@derive(Copy)
 enum Built { Built, Stopped, Mismatch }
 
 /// Builds file `todo[n]` at `path`, fetching chunks as it needs them.
@@ -312,7 +321,7 @@ pub fn copy_to(from: str, to: str, overwrite: bool) needs { std.sys.Fs } fails {
 /// Downloads `url` to `path`, going on from what is already there. `size` of `0` means unknown.
 pub fn fetch_file(url: str, token: str, path: str, size: u64, ask: () -> Order, tell: |Progress| -> ()) -> End needs { http.Client, std.sys.Fs } fails { Broken } {
     try { stream(url, token, path, size, ask, tell)? } catch {
-        std.sys.IoError { path, kind } => fail disk(std.sys.IoError { path, kind })
+        std.sys.IoError { path: file, kind } => fail disk(std.sys.IoError { path: file, kind })
         Broken { why } => fail Broken { why }
         http.ClientError.Request { kind, .. } => fail Broken { why: "The download broke off: $kind" }
         http.ClientError.Response { status, .. } => fail Broken { why: "The server refused the download (status $status)" }

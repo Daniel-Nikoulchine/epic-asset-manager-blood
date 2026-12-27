@@ -27,6 +27,8 @@ pub fn scan(dirs: Vec<str>) -> Vec<Project> needs { std.sys.Fs } {
 }
 
 fn walk(dir: str, depth: u64, mut out: Vec<Project>) needs { std.sys.Fs } {
+    // An engine brings templates and samples, which aren't the user's projects.
+    if std.sys.Fs.exists(std.path.join(dir, "Engine/Build/Build.version")) ?? false { return }
     let entries = std.sys.Fs.list(dir) ?? return
     let found = false
     for e in entries {

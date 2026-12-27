@@ -34,8 +34,8 @@ fn plan(copies: Vec<Copy>) -> Plan {
 fn path_of(guid: str, hash: u64) -> str { "/x/ChunksV4/00/000000000000000${hash}_$guid.chunk" }
 
 fn serve(first: str, second: str) needs { http.ClientStubCtrl } {
-    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(FIRST, 1) }, 200, eam.manifest.chunk_file(first, true, true))
-    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(SECOND, 2) }, 200, eam.manifest.chunk_file(second, false, true))
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(FIRST, 1) }, 200, eam.manifest.chunk_file(first, .Zlib, true))
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path_of(SECOND, 2) }, 200, eam.manifest.chunk_file(second, .Raw, true))
 }
 
 fn go() -> Order { .Go }
@@ -158,5 +158,15 @@ test "wrong ranges and short files are reported" {
         assert std.sys.Fs.read_text("/e/e.zip")? == "0123"
         http.ClientStubCtrl.on_get("/f.zip", 200, "01")
         assert (try fetch_file("https://one.test/f.zip", "", "/e/f.zip", 10, go, ignore)) == .Err(Broken { why: "The download ended after 2 of 10 bytes" })
+    }
+}
+
+test "temporary file cleanup tolerates a repeated cancellation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/temp")?
+        std.sys.write_text("/temp/layer", "partial")?
+        remove_if_present("/temp/layer")?
+        remove_if_present("/temp/layer")?
+        assert !std.sys.Fs.exists("/temp/layer")?
     }
 }

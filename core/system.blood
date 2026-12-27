@@ -57,10 +57,38 @@ pub fn recall(s: Secret) -> Option<str> needs { std.sys.Process } {
     if v.is_empty() { .None } else { .Some(v) }
 }
 
-pub fn forget(s: Secret) needs { std.sys.Process } { let _ = try run("secret-tool", ["clear", "application", APP, "type", s.type_name()]) }
+pub fn forget(s: Secret) needs { std.sys.Process } fails { Failed } {
+    let _ = run("secret-tool", ["clear", "application", APP, "type", s.type_name()])?
+}
 
 /// Unpacks an engine archive, keeping which files are programs.
 pub fn unzip(archive: str, into: str) needs { std.sys.Process } fails { Failed } { let _ = run("unzip", ["-q", "-o", archive.clone(), "-d", into.clone()])? }
+
+/// How large the files in `archive` are once unpacked, if `unzip` can tell.
+pub fn unzipped_size(archive: str) -> Option<u64> needs { std.sys.Process } {
+    let said = run("env", ["LC_ALL=C", "unzip", "-Zt", archive.clone()]) ?? return .None
+    size_in(said)
+}
+
+/// Reads `2 files, 11 bytes uncompressed, 9 bytes compressed:  18.2%`.
+pub fn size_in(said: str) -> Option<u64> {
+    let end = said.find(" bytes uncompressed") ?? return .None
+    let from = end
+    while from > 0 && said.byte(from - 1) != 32u8 { from -= 1 }
+    .Some(std.num.parse_u64(said[from..end]) ?? return .None)
+}
+
+/// Fails when the disk that holds `dir` has less than `need` bytes free. A disk that can't be
+/// asked counts as large enough.
+pub fn check_room(dir: str, need: u64) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let at = dir.clone()
+    while !(std.sys.Fs.exists(at) ?? false) { at = std.path.parent(at) ?? return }
+    let said = run("df", ["-B1", "--output=avail", at]) ?? return
+    let free = std.num.parse_u64(last_line(said)) ?? return
+    if free < need { fail Failed { why: "Not enough space for $dir: it needs ${gigabytes(need)}, and ${gigabytes(free)} are free" } }
+}
+
+fn gigabytes(n: u64) -> str { let tenths = n / 100_000_000; "${tenths / 10}.${tenths % 10} GB" }
 
 /// Unpacks the engine's folder from one layer of Epic's container image.
 pub fn untar_engine(layer: str, into: str) needs { std.sys.Process } fails { Failed } {
@@ -88,11 +116,14 @@ fn start(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails
     }
 }
 
-/// Opens the editor of the engine in `engine`, with a project when one is named.
-pub fn launch(engine: str, project: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+/// Opens the editor of the engine in `engine`, with a project when one is named. `with` goes before
+/// the editor: `env` takes variables there as well as another program, such as a container's.
+pub fn launch(engine: str, project: str, with: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
     let .Some(editor) = eam.engine.editor(engine) else { fail Failed { why: "There is no Unreal editor in $engine" } }
     // Newer versions of glibc crash the editor when they sort its libraries the new way.
-    let args: Vec<str> = ["GLIBC_TUNABLES=glibc.rtld.dynamic_sort=2", editor]
+    let args: Vec<str> = ["GLIBC_TUNABLES=glibc.rtld.dynamic_sort=2"]
+    for w in with.split(" ") { if !w.is_empty() { args.push(w.clone()) } }
+    args.push(editor)
     if !project.is_empty() { args.push(project.clone()) }
     start("env", args, engine)?
 }
@@ -106,6 +137,18 @@ pub fn pick_folder(title: str) -> Option<str> needs { std.sys.Process } fails { 
     match try run("kdialog", ["--title", title.clone(), "--getexistingdirectory", "."]) {
         .Ok(p) => folder_line(p)
         .Err(e) => if e.why.contains("isn't installed") { fail Failed { why: "Install zenity or kdialog to pick folders, or type the path" } } else { .None }
+    }
+}
+
+/// Asks the user for a `.zip` file; nothing when they change their mind.
+pub fn pick_zip(title: str) -> Option<str> needs { std.sys.Process } fails { Failed } {
+    match try run("zenity", ["--file-selection", "--file-filter=*.zip", "--title=$title"]) {
+        .Ok(p) => return folder_line(p)
+        .Err(e) => if !e.why.contains("isn't installed") { return .None }
+    }
+    match try run("kdialog", ["--title", title.clone(), "--getopenfilename", ".", "*.zip"]) {
+        .Ok(p) => folder_line(p)
+        .Err(e) => if e.why.contains("isn't installed") { fail Failed { why: "Install zenity or kdialog to pick files" } } else { .None }
     }
 }
 

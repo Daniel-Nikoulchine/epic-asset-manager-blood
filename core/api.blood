@@ -247,8 +247,8 @@ fn parse_fab_places(body: str) -> Vec<(str, str)> fails { std.json.Bad } {
 pub fn fetch_all(urls: Vec<str>, at_once: u64) -> Vec<Result<Vec<u8>, Trouble>> needs { http.Client } {
     let reqs = [http.ClientRequest.get(u).with_max_response_bytes(MAX_BODY / 8) for u in urls]
     let out: Vec<Result<Vec<u8>, Trouble>> = []
-    for a in http.Client.execute_all(reqs, at_once) {
-        out.push(match a {
+    for a in move http.Client.execute_all(reqs, at_once) {
+        out.push(match move a {
             .Ok(r) => if r.is_ok() { .Ok(r.body) } else { .Err(refused(r.status, r.body)) }
             .Err(e) => .Err(from_client(e))
         })
@@ -299,7 +299,7 @@ pub fn claim(token: str, uid: str) needs { http.Client } fails { Trouble } {
 pub fn engine_offers(token: str) -> Vec<eam.engine.Offer> needs { http.Client } fails { Trouble } {
     let code_body = get("$ACCOUNT/exchange", token)?
     let code = eam.json.text(read("exchange code", try std.json.Value.parse(code_body))?, "code")
-    let first = http.Client.execute(http.ClientRequest.get("https://www.epicgames.com/id/api/reputation")) ?? fail Trouble.Offline { detail: "www.epicgames.com didn't answer" }
+    let first = http.Client.execute(http.ClientRequest.get("https://www.epicgames.com/id/api/csrf")) ?? fail Trouble.Offline { detail: "www.epicgames.com didn't answer" }
     let .Some(xsrf) = cookie(first.headers.get_all("Set-Cookie"), "XSRF-TOKEN") else { fail Trouble.Odd { what: "no XSRF cookie" } }
     let ask = std.json.object()
     ask.push("exchangeCode", .Str { value: code })
@@ -309,7 +309,11 @@ pub fn engine_offers(token: str) -> Vec<eam.engine.Offer> needs { http.Client } 
     let sid_body = get("https://www.epicgames.com/id/api/redirect", "")?
     let sid = eam.json.text(read("web session", try std.json.Value.parse(sid_body))?, "sid")
     if sid.is_empty() { fail Trouble.Odd { what: "no web session" } }
-    let _ = get("$UNREAL/id/api/set-sid?sid=${escape(sid)}", "")?
+    // Epic now often lets only browsers through here, by a check no program should get around.
+    match try get("$UNREAL/id/api/set-sid?sid=${escape(sid)}", "") {
+        .Ok(_) => {}
+        .Err(t) => if t is .Refused { status: 403, .. } { fail Trouble.Refused { status: 403, detail: "unrealengine.com only answers browsers. Get the engine from its download page, then install the .zip here." } } else { fail t }
+    }
     let _ = get("$UNREAL/api/cosmos/auth", "")?
     let eula_body = get("$UNREAL/api/cosmos/eula/accept?eulaId=unreal_engine2&locale=en", "")?
     let eula = read("licence check", try std.json.Value.parse(eula_body))?
@@ -334,13 +338,24 @@ pub fn registry_pass(user: str, token: str) -> str needs { http.Client } fails {
     let r = http.ClientRequest.get("$REGISTRY/token?service=ghcr.io&scope=repository:$IMAGE:pull")
     let pair = std.enc.base64_str(std.bytes.of_str("$user:$token"), .Standard)
     set(mut r, "Authorization", "Basic $pair")?
-    let body = text_of(send(move r)?)?
+    let body = text_of(from_registry(try send(move r))?)?
     eam.json.text(read("registry pass", try std.json.Value.parse(body))?, "token")
+}
+
+/// Says what to do when GitHub refuses. Its `401` must not pass for the end of Epic's session.
+fn from_registry<T>(move answer: Result<T, Trouble>) -> T fails { Trouble } {
+    match move answer {
+        .Ok(v) => v
+        .Err(t) => match t {
+            .Refused { status: 401 | 403, .. } => fail Trouble.Refused { status: 403, detail: "GitHub gives no access to Epic's images. The token needs read:packages, and your GitHub account must be linked to Epic and have accepted the invitation to the EpicGames organisation." }
+            _ => fail t
+        }
+    }
 }
 
 /// The image tags that hold a ready-built engine, newest first.
 pub fn registry_tags(pass: str) -> Vec<str> needs { http.Client } fails { Trouble } {
-    let body = get("$REGISTRY/v2/$IMAGE/tags/list?n=1000", pass)?
+    let body = from_registry(try get("$REGISTRY/v2/$IMAGE/tags/list?n=1000", pass))?
     let tags = eam.json.texts(read("tag list", try std.json.Value.parse(body))?, "tags")
     let out = [t.clone() for t in tags if !tag_version(t).is_empty()]
     out.sort_by { a, b => eam.version.compare(tag_version(b), tag_version(a)) }
@@ -365,7 +380,7 @@ pub fn Layer.url(l: Layer) -> str { "$REGISTRY/v2/$IMAGE/blobs/${l.digest}" }
 pub fn registry_layers(pass: str, tag: str) -> Vec<Layer> needs { http.Client } fails { Trouble } {
     let r = signed(http.ClientRequest.get("$REGISTRY/v2/$IMAGE/manifests/${escape(tag)}"), pass)?
     set(mut r, "Accept", "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json")?
-    let body = text_of(send(move r)?)?
+    let body = text_of(from_registry(try send(move r))?)?
     let v = read("image manifest", try std.json.Value.parse(body))?
     [Layer { digest: eam.json.text(l, "digest"), size: eam.json.number(l, "size") } for l in eam.json.list(v, "layers")]
 }

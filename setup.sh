@@ -1,27 +1,40 @@
 #!/bin/sh
-# Fetches what Blood's package manager can't: the UI packages as local source (Blood 0.0.23
+# Fetches what Blood's package manager can't: the UI packages as local source (Blood
 # refuses the Linux UI's C code from a fetched package) and the wgpu-native library it draws with.
-# Usage: ./setup.sh [path to a Blood checkout at v0.0.23]
+# Usage: ./setup.sh [path to a Blood checkout matching workspace.blood]
 set -eu
 cd "$(dirname "$0")"
-tag=v0.0.23
+version=$(sed -n 's/^ *toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+tag=v${version:?missing toolchain in workspace.blood}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-if [ ! -f pkg/ui/package.blood ]; then
+refresh=0
+packages="abi color gpu motion verify ui"
+for package in $packages; do
+    [ -f "pkg/$package/package.blood" ] || refresh=1
+done
+if [ "$refresh" = 1 ] || [ "$(cat pkg/.blood-tag 2>/dev/null || true)" != "$tag" ]; then
     blood_src=${1:-}
     if [ -z "$blood_src" ]; then
         blood_src=$tmp/blood
         git clone --quiet --depth 1 --branch "$tag" https://github.com/anomalyco/blood "$blood_src"
     fi
-    mkdir -p pkg
+    mkdir -p pkg "$tmp/packages"
     cp "$blood_src/LICENSE" pkg/LICENSE
-    cp -r "$blood_src/pkg/abi" "$blood_src/pkg/verify" "$blood_src/pkg/ui" pkg/
+    for package in $packages; do
+        cp -r "$blood_src/pkg/$package" "$tmp/packages/"
+    done
+    for package in $packages; do
+        rm -rf "pkg/$package"
+        mv "$tmp/packages/$package" pkg/
+    done
     # Folders with a manifest of their own are other packages; keep the ones workspace.blood lists.
     find pkg/ui -mindepth 2 -name package.blood | while read -r manifest; do
         dir=$(dirname "$manifest")
         grep -q "\"$dir\"" workspace.blood || rm -rf "$dir"
     done
+    echo "$tag" > pkg/.blood-tag
 fi
 
 if [ ! -f deps/wgpu/lib/libwgpu_native.so ]; then
@@ -36,4 +49,3 @@ if [ ! -f deps/wgpu/lib/libwgpu_native.so ]; then
     mkdir -p deps/wgpu
     unzip -q -o "$tmp/wgpu.zip" -d deps/wgpu
 fi
-echo "Ready. Build with ./build.sh"

@@ -27,3 +27,12 @@ test "pasted codes" {
     assert code_from_paste("two words") is .None
     assert code_from_paste("a&grant_type=password") is .None
 }
+
+test "a page without a code is told apart from nonsense" {
+    let held = r#"{"errorCode":"errors.com.epicgames.oauth.corrective_action_required","metadata":{"correctiveAction":"PRIVACY_POLICY_ACCEPTANCE"}}"#
+    assert is_held_up(held) && code_from_paste(held) is .None
+    // Its `sid` is no authorization code.
+    let empty = r#"{"redirectUrl":"x","authorizationCode":null,"sid":"beef"}"#
+    assert is_held_up(empty) && code_from_paste(empty) is .None
+    for fine in ["", "beef", "two words", r#"{"authorizationCode":"beef"}"#] { assert !is_held_up(fine) }
+}

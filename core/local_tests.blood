@@ -69,14 +69,14 @@ test "project names" {
 test "settings survive a round trip and a damaged file" {
     provide { std.sys.MemFs } {
         let p = eam.settings.Places { home: "/h", config: "/h/c", cache: "/h/k" }
-        let s = eam.settings.load(p)
+        let s = eam.settings.load(p)?
         assert s.vaults == ["/h/Documents/EpicVault"]
         s.favorites.push("x")
         s.last_engine.insert("/p", "/e")
         eam.settings.save(p, s)?
-        assert eam.settings.load(p) == s
+        assert eam.settings.load(p)? == s
         std.sys.write_text("/h/c/settings.json", "{")?
-        assert eam.settings.load(p) == eam.settings.defaults(p)
+        assert eam.settings.load(p)? == eam.settings.defaults(p)
         assert std.sys.Fs.read_text("/h/c/settings.json.damaged")? == "{"
     }
 }
@@ -85,4 +85,61 @@ test "older settings files keep working" {
     let s = std.json.decode<eam.settings.Settings>(r#"{"dark":false}"#)?
     assert !s.dark
     assert s.favorites.is_empty()
+}
+
+fn fake_engine(path: str, version: str, ready_made: bool) -> eam.engine.Engine {
+    eam.engine.Engine { path: path.clone(), guid: "K$path", version: version.clone(), ready_made }
+}
+
+test "projects name Epic's builds by version and others by key" {
+    let all: Vec<eam.engine.Engine> = [fake_engine("/a", "5.8.1", true), fake_engine("/b", "5.8.0", true), fake_engine("/c", "5.7.4", false), fake_engine("/d", "", true)]
+    assert [eam.engine.association_for(all, i) for i in 0..4] == ["5.8", "K/b", "K/c", "K/d"]
+    assert eam.engine.find_for(all, "5.8.0") == .Some(1)
+    assert eam.engine.find_for(all, "5.7.1") == .Some(2)
+    assert eam.engine.find_for(all, "5.9.1") is .None
+    assert eam.engine.find_for(all, "some.key.x") is .None
+}
+
+test "archives from a browser" {
+    assert eam.engine.archive_version("/d l/Linux_Unreal_Engine_5.7.3.zip") == .Some("5.7.3")
+    assert eam.engine.archive_version("/d/Linux_Unreal_Engine_5.7.3 (1).zip") == .Some("5.7.3")
+    assert eam.engine.archive_version("/d/Linux_Unreal_Engine_5.7.3(2).zip") == .Some("5.7.3")
+    assert eam.engine.archive_version("/Linux_Unreal_Engine_5.7.3.zip/other.zip") is .None
+    assert eam.system.size_in("2 files, 11 bytes uncompressed, 9 bytes compressed:  18.2%\n") == .Some(11)
+    assert eam.system.size_in("Empty zipfile.") is .None
+}
+
+test "only engines in the user's folders can be deleted, and never a source checkout" {
+    provide { std.sys.MemFs } {
+        for d in ["/e/good", "/e/source", "/other/x"] {
+            std.sys.Fs.make_dir_all("$d/Engine/Build")?
+            std.sys.write_text("$d/Engine/Build/Build.version", VERSION)?
+        }
+        std.sys.Fs.make_dir_all("/e/source/.git")?
+        std.sys.Fs.make_dir_all("/e/none")?
+        assert eam.engine.is_removable("/e/good", ["/e"])
+        for bad in ["/e/source", "/e/none", "/e", "/other/x", "/"] { assert !eam.engine.is_removable(bad, ["/e"]) }
+    }
+}
+
+test "an engine's templates aren't projects" {
+    provide { std.sys.MemFs } {
+        for d in ["/p/5.4/Engine/Build", "/p/5.4/Templates/TP", "/p/Mine"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/p/5.4/Engine/Build/Build.version", VERSION)?
+        std.sys.write_text("/p/5.4/Templates/TP/TP.uproject", "{}")?
+        std.sys.write_text("/p/Mine/Mine.uproject", "{}")?
+        assert [p.name.clone() for p in eam.project.scan(["/p"])] == ["Mine"]
+    }
+}
+
+test "a complete release in a later vault takes precedence over a partial copy" {
+    provide { std.sys.MemFs } {
+        let vaults: Vec<str> = ["/one", "/two"]
+        std.sys.Fs.make_dir_all("/one/Pack/data")?
+        std.sys.write_text("/one/Pack/incomplete", "")?
+        assert eam.settings.vault_copy(vaults, "Pack") == .Some("/one/Pack")
+        std.sys.Fs.make_dir_all("/two/Pack/data")?
+        assert eam.settings.vault_copy(vaults, "Pack") == .Some("/two/Pack")
+        assert eam.settings.vault_copy(vaults, "Missing") is .None
+    }
 }

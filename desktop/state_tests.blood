@@ -134,3 +134,72 @@ test "every page draws at a small size" {
         assert w.rect_of(ui.key("root").child("window")) is .Some(_)
     }
 }
+
+test "a favourite survives its entry joining another" {
+    let s = signed_in()
+    tell(mut s, .Favorite { id: "2" })
+    tell(mut s, .Open { id: "2" })
+    let twin = eam.library.Item { releases: [eam.library.Release { id: "r2" }], ..thing("1", "Water") }
+    tell(mut s, .From { event: .Items { items: [twin, thing("2", "Water")] } })
+    assert s.items.len() == 1
+    assert s.settings.favorites == ["1"]
+    assert s.item() is .Some(i) && i.id == "1"
+}
+
+test "an engine archive becomes a download, anything else a note" {
+    let s = signed_in()
+    tell(mut s, .From { event: .PickedArchive { path: "/d/Linux_Unreal_Engine_5.7.3.zip" } })
+    assert s.tasks.len() == 1 && s.tasks[0].title == "Unreal Engine 5.7.3"
+    tell(mut s, .From { event: .PickedArchive { path: "/d/holiday.zip" } })
+    assert s.tasks.len() == 1
+}
+
+test "deleting an engine needs a yes" {
+    let s = signed_in()
+    tell(mut s, .Ask { question: .DeleteEngine { path: "/e/5", title: "Unreal Engine 5" } })
+    assert s.outbox.is_empty()
+    tell(mut s, .Yes)
+    assert s.outbox == [Job.DeleteEngine { path: "/e/5" }]
+}
+
+test "a library that couldn't load can be asked for again" {
+    let s = signed_in()
+    s.loading = true
+    tell(mut s, .From { event: .Note { text: "Couldn't reach the server", bad: true } })
+    assert !s.loading
+}
+
+test "rescanning keeps the selected project by path and clears a missing target" {
+    let s = signed_in()
+    let a = eam.project.Project { name: "A", path: "/a/A.uproject" }
+    let b = eam.project.Project { name: "B", path: "/b/B.uproject" }
+    s.projects = [b.clone()]
+    tell(mut s, .PickTarget { ix: 0 })
+    tell(mut s, .From { event: .Local { engines: [], projects: [a.clone(), b.clone()], have: [] } })
+    assert s.target == .Some(1u64)
+    tell(mut s, .From { event: .Local { engines: [], projects: [a, b], have: [] } })
+    tell(mut s, .PickTarget { ix: 0 })
+    tell(mut s, .From { event: .Local { engines: [], projects: [eam.project.Project { name: "A", path: "/other/A.uproject" }], have: [] } })
+    assert s.target is .None
+}
+
+test "an expired session clears the previous library" {
+    let s = signed_in()
+    tell(mut s, .Open { id: "1" })
+    tell(mut s, .From { event: .SignedOut { why: "Expired" } })
+    assert s.items.is_empty() && s.shown.is_empty() && s.categories.is_empty()
+    assert s.open is .None && s.session is .None && !s.loading
+}
+
+test "launcher links ignore slashes in queries and fragments" {
+    assert link_name("com.epicgames.launcher://ue/marketplace/product/Rocks/?next=/x") == "Rocks"
+    assert link_name("com.epicgames.launcher://ue/marketplace/product/Rocks#tab/a") == "Rocks"
+}
+
+test "signing out hands the worker the session before clearing it" {
+    let s = signed_in()
+    let previous = s.session.clone()
+    tell(mut s, .SignOut)
+    assert s.session is .None && s.items.is_empty()
+    assert s.outbox == [Job.SignOut { previous }]
+}

@@ -56,3 +56,10 @@ test "cookies and image tags" {
     assert tag_version("runtime") == ""
     assert tag_version("dev-5.3") == ""
 }
+
+test "GitHub's refusal doesn't look like the end of Epic's session" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v2/epicgames/unreal-engine/tags/list", 401, "{}")
+        assert (try registry_tags("p")).err() is .Some(.Refused { status, detail }) && status == 403 && detail.contains("read:packages")
+    }
+}

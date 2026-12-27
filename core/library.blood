@@ -19,6 +19,10 @@ pub fn Kind.label(k: Kind) -> str {
 @derive(Copy, Eq, Show, std.Json)
 pub enum Origin { Store, Fab }
 
+/// The entry a release is asked for under.
+@derive(Eq, Show, std.Json)
+pub struct Source { pub id: str, pub catalog: str, pub origin: Origin }
+
 /// One downloadable version of an item.
 @derive(Eq, Show, std.Json)
 pub struct Release {
@@ -31,6 +35,8 @@ pub struct Release {
     /// RFC 3339, which sorts as text.
     pub added: str = ""
     pub note: str = ""
+    /// Set by `merged` where it can differ from the item's own.
+    pub source: Option<Source> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -50,11 +56,21 @@ pub struct Item {
     pub releases: Vec<Release> = []
     /// Changes when the store has a newer build, so a cached copy knows it is stale.
     pub stamp: str = ""
+    /// Ids of the other entries `merged` put into this one.
+    pub twins: Vec<str> = []
 }
 
-/// The newest release date, or nothing when there is no release.
+/// The item as the service that has release `r` knows it.
+pub fn Item.sold_as(i: Item, r: Release) -> Item {
+    let from = r.source ?? return i.clone()
+    Item { id: from.id.clone(), catalog: from.catalog.clone(), origin: from.origin, ..i.clone() }
+}
+
+/// The newest release date, or nothing when none is known; Fab gives none.
 pub fn Item.released(i: Item) -> str {
-    if i.releases.is_empty() { "" } else { i.releases[0].added.clone() }
+    let last = ""
+    for r in i.releases { if r.added > last { last = r.added.clone() } }
+    last
 }
 
 /// Every engine version some release supports, newest first.
@@ -215,6 +231,95 @@ fn best_image(images: Vec<std.json.Value>) -> str {
         if better || url.is_empty() { url = eam.json.text(i, "url"); best = w }
     }
     url
+}
+
+// ---- One entry per product ----------------------------------------------------------------------
+
+/// `items` with every product once. What was bought before Fab is listed up to three times: twice
+/// by the store and once by Fab. Titles differ between them, but they share releases.
+pub fn merged(items: Vec<Item>) -> Vec<Item> {
+    // `first[i]` leads to the earliest entry of the same product.
+    let first: Vec<u64> = [i for i in 0..items.len()]
+    let owner: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        for r in items[i].releases {
+            if r.id.is_empty() { continue }
+            if owner.lookup(r.id) is .Some(o) {
+                let a = root(first, o)
+                let b = root(first, i)
+                first[std.num.max(a, b)] = std.num.min(a, b)
+            } else {
+                owner.insert(r.id.clone(), i)
+            }
+        }
+    }
+    let out: Vec<Item> = []
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..items.len() {
+        let top = root(first, i)
+        if place.lookup(top) is .Some(at) {
+            out[at] = joined(out[at], items[i])
+        } else {
+            place.insert(top, out.len())
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+fn root(first: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while first[at] != at { at = first[at] }
+    at
+}
+
+/// `a` with what `b`, another entry of the same product, adds. Fab has the current title and picture.
+fn joined(a: Item, b: Item) -> Item {
+    let releases = [sourced(a, r) for r in a.releases]
+    for r in b.releases {
+        let at = releases.len()
+        for k in 0..releases.len() { if releases[k].id == r.id { at = k } }
+        if at == releases.len() { releases.push(sourced(b, r)); continue }
+        for e in r.engines { if !releases[at].engines.contains(e) { releases[at].engines.push(e.clone()) } }
+        for p in r.platforms { if !releases[at].platforms.contains(p) { releases[at].platforms.push(p.clone()) } }
+        if releases[at].added.is_empty() { releases[at].added = r.added.clone() }
+        if releases[at].title.is_empty() { releases[at].title = r.title.clone() }
+        if releases[at].note.is_empty() { releases[at].note = r.note.clone() }
+        if b.origin is .Fab { releases[at].source = sourced(b, r).source }
+    }
+    releases.sort_by { x, y =>
+        let o = eam.version.compare(newest(y), newest(x))
+        if o is .Equal { y.added.cmp(x.added) } else { o }
+    }
+    let categories = a.categories.clone()
+    for c in b.categories { if !categories.contains(c) { categories.push(c.clone()) } }
+    let twins = a.twins.clone()
+    if b.id != a.id { twins.push(b.id.clone()) }
+    let fab = b.origin is .Fab
+    Item {
+        kind: if a.kind is .Other { b.kind } else { a.kind }
+        title: if fab { first_of(b.title, a.title) } else { first_of(a.title, b.title) }
+        description: first_of(a.description, b.description)
+        developer: first_of(a.developer, b.developer)
+        image: if fab { first_of(b.image, a.image) } else { first_of(a.image, b.image) }
+        updated: if b.updated > a.updated { b.updated.clone() } else { a.updated.clone() }
+        categories
+        releases
+        twins
+        ..a.clone()
+    }
+}
+
+fn sourced(i: Item, r: Release) -> Release {
+    if r.source is .Some(_) { return r.clone() }
+    Release { source: .Some(Source { id: i.id.clone(), catalog: i.catalog.clone(), origin: i.origin }), ..r.clone() }
+}
+
+/// The newest engine version `r` works with.
+fn newest(r: Release) -> str {
+    let top = ""
+    for e in r.engines { if top.is_empty() || eam.version.compare(e, top) is .Greater { top = e.clone() } }
+    top
 }
 
 // ---- Fab's public catalogue -------------------------------------------------------------------

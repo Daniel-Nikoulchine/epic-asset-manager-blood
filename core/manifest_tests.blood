@@ -137,7 +137,11 @@ test "UTF-16 names" {
     assert r.at == 10
 }
 
-fn chunk_file(content: str, packed: bool, good: bool) -> Vec<u8> {
+@derive(Copy)
+enum ChunkFormat { Raw, Zlib }
+
+fn chunk_file(content: str, format: ChunkFormat, good: bool) -> Vec<u8> {
+    let packed = format is .Zlib
     let raw = std.bytes.of_str(content)
     let stored = if packed { std.compress.deflate.deflate_zlib(raw) } else { raw.clone() }
     let out = std.bytes.Bytes.new()
@@ -156,9 +160,9 @@ fn chunk_file(content: str, packed: bool, good: bool) -> Vec<u8> {
 }
 
 test "chunk files" {
-    assert open_chunk(chunk_file("payload", true, true))? == std.bytes.of_str("payload")
-    assert open_chunk(chunk_file("payload", false, true))? == std.bytes.of_str("payload")
-    assert (try open_chunk(chunk_file("payload", true, false))).is_err()
-    let whole = chunk_file("payload", true, true)
+    assert open_chunk(chunk_file("payload", .Zlib, true))? == std.bytes.of_str("payload")
+    assert open_chunk(chunk_file("payload", .Raw, true))? == std.bytes.of_str("payload")
+    assert (try open_chunk(chunk_file("payload", .Zlib, false))).is_err()
+    let whole = chunk_file("payload", .Zlib, true)
     for n in 0..whole.len() { assert (try open_chunk(whole[0..n])).is_err() }
 }

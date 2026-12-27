@@ -16,7 +16,7 @@ Then read [features/README.md](features/README.md) and the file for the feature 
 
 ## Launch
 
-    ./build.sh          # a few seconds; needs blood 0.0.23 on PATH (~/.blood/bin)
+    ./build.sh          # a few seconds; needs blood 0.0.25 on PATH (~/.blood/bin)
     $D launch           # ready when it prints READY; --empty starts without engine and projects
 
 Each `launch` gets its own Xvfb display, home, cache and keyring in `/tmp/eam-verify-<uid>/<run>`,

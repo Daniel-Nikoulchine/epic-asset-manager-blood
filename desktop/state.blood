@@ -36,6 +36,7 @@ pub fn Task.is_over(t: Task) -> bool { t.stand is .Done || t.stand is .Cancelled
 pub enum Question {
     Delete { release: str, title: str }
     Claim { uid: str, title: str }
+    DeleteEngine { path: str, title: str }
 }
 
 @derive(Copy)
@@ -57,6 +58,7 @@ pub enum Msg {
     Yes
     // Signing in
     OpenLogin
+    OpenTerms
     Code { text: str }
     SubmitCode
     SignOut
@@ -94,6 +96,7 @@ pub enum Msg {
     AskTags
     GetEngine { version: str }
     GetDocker { tag: str }
+    PickArchive
     Launch { engine: str, project: str }
     Show { target: str }
     // Projects
@@ -116,6 +119,7 @@ pub enum Msg {
     User { text: str }
     Token { text: str }
     SaveGitHub
+    LaunchWith { text: str }
 }
 
 pub struct Note { pub id: u64, pub text: str, pub bad: bool }
@@ -132,6 +136,8 @@ pub struct State {
     pub sign_in: SignIn = .Unknown
     pub session: Option<eam.auth.Session> = .None
     pub code: str = ""
+    /// Epic's page came without a code, because the account has something to accept first.
+    pub held_up: bool = false
 
     pub items: Vec<eam.library.Item> = []
     /// Positions in `items` that pass the filters, in order.
@@ -164,6 +170,8 @@ pub struct State {
     pub fab_about: str = ""
 
     pub engines: Vec<eam.engine.Engine> = []
+    /// Folders of the engines that may be deleted from here.
+    pub removable: Vec<str> = []
     pub projects: Vec<eam.project.Project> = []
     /// The releases that lie complete in a vault.
     pub have: Set<str> = Set.new()
@@ -191,6 +199,7 @@ pub struct State {
     pub now_ns: u64 = 0
     /// Set when `settings` has to be written to disk.
     pub unsaved: bool = false
+    pub settings_read_only: bool = false
     last_id: u64 = 0
 }
 
@@ -260,11 +269,20 @@ fn State.refilter(mut s: State) {
     if s.leaf >= pages { s.leaf = pages - 1 }
 }
 
+/// Carries the open item and the favourites over when entry `old` became part of item `new`.
+fn State.rename(mut s: State, old: str, new: str) {
+    if s.open == .Some(old.clone()) { s.open = .Some(new.clone()) }
+    if !s.settings.favorites.contains(old) { return }
+    s.settings.favorites.retain(|f| f != old)
+    if !s.settings.favorites.contains(new) { s.settings.favorites.push(new.clone()) }
+    s.unsaved = true
+}
+
 /// Opens the item a `com.epicgames.launcher://` link names, once the library knows it.
 fn State.follow_link(mut s: State) {
     if s.link.is_empty() { return }
     for i in s.items {
-        let named = i.id == s.link
+        let named = i.id == s.link || i.twins.contains(s.link)
         for r in i.releases { if r.id == s.link { named = true } }
         if named {
             s.page = .Library
@@ -278,10 +296,12 @@ fn State.follow_link(mut s: State) {
 /// The name at the end of a link such as `com.epicgames.launcher://ue/marketplace/product/Name`.
 pub fn link_name(arg: str) -> str {
     if !arg.starts_with("com.epicgames.launcher:") { return "" }
-    let from = arg.len()
-    while from > 0 && arg.byte(from - 1) != 47u8 { from -= 1 }
-    let to = from
+    let to: u64 = 0
     while to < arg.len() && arg.byte(to) != 63u8 && arg.byte(to) != 35u8 { to += 1 }
+    while to > 0 && arg.byte(to - 1) == 47u8 { to -= 1 }
+    let from = to
+    while from > 0 && arg.byte(from - 1) != 47u8 { from -= 1 }
+    if from == 0 { return "" }
     arg[from..to].clone()
 }
 
@@ -378,6 +398,22 @@ fn State.search_fab(mut s: State) {
     s.job(.Search { search: s.fab.clone() })
 }
 
+fn State.clear_session(mut s: State) {
+    s.session = .None
+    s.sign_in = .Out
+    s.items = []
+    s.shown = []
+    s.categories = []
+    s.open = .None
+    s.offers = .None
+    s.offers_busy = false
+    s.category = ""
+    s.loading = false
+    s.loaded = 0
+    s.to_load = 0
+    s.leaf = 0
+}
+
 /// Carries out one message.
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let keeps_menu = msg is .Menu { .. } || msg is .From { .. } || msg is .Tick || msg is .Minute || msg is .Resized { .. }
@@ -402,30 +438,25 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             match q {
                 .Some(.Delete { release, .. }) => s.job(.Delete { release: release.clone() })
                 .Some(.Claim { uid, .. }) => s.job(.Claim { uid: uid.clone() })
+                .Some(.DeleteEngine { path, .. }) => s.job(.DeleteEngine { path: path.clone() })
                 .None => {}
             }
         }
 
         .OpenLogin => s.job(.Show { target: eam.auth.LOGIN_URL.clone() })
-        .Code { text } => s.code = move text
+        .OpenTerms => s.job(.Show { target: eam.auth.TERMS_URL.clone() })
+        .Code { text } => { s.code = move text; s.held_up = eam.auth.is_held_up(s.code) }
         .SubmitCode => match eam.auth.code_from_paste(s.code) {
             .Some(code) => {
                 s.code = ""
                 s.sign_in = .Busy
                 s.job(.SignIn { code: code.clone() })
             }
-            .None => s.note("That isn't an authorization code. Copy the whole page, or only the code.", true)
+            .None => if !s.held_up { s.note("That isn't an authorization code. Copy the whole page, or only the code.", true) }
         }
         .SignOut => {
-            s.job(.SignOut)
-            s.session = .None
-            s.sign_in = .Out
-            s.items = []
-            s.shown = []
-            s.categories = []
-            s.open = .None
-            s.offers = .None
-            s.loading = false
+            s.job(.SignOut { previous: s.session.clone() })
+            s.clear_session()
         }
 
         .Find { text } => { s.search = move text; s.leaf = 0; s.refilter() }
@@ -477,7 +508,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .OpenVault => {
             let r = picked_release(s) ?? return
-            for v in s.settings.vaults { s.job(.Show { target: std.path.join(v, r.id) }); break }
+            s.job(.OpenVault { release: r.id.clone() })
         }
 
         .FabText { text } => s.fab_text = move text
@@ -500,6 +531,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .AskTags => if !s.tags_busy { s.tags_busy = true; s.job(.Tags) }
         .GetEngine { version } => { let title = "Unreal Engine $version"; s.download(.EpicEngine { version }, title) }
         .GetDocker { tag } => { let title = "Unreal Engine $tag (Docker)"; s.download(.DockerEngine { tag }, title) }
+        .PickArchive => s.job(.PickArchive)
         .Launch { engine, project } => {
             if !project.is_empty() { s.settings.last_engine.insert(project.clone(), engine.clone()); s.unsaved = true }
             s.job(.Launch { engine, project })
@@ -515,7 +547,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .CloseProject => { s.project = .None; s.log = .None }
         .PickEngine { ix } => if s.project is .Some(path) && ix < s.engines.len() {
-            let association = s.engines[ix].association()
+            let association = eam.engine.association_for(s.engines, ix)
             s.settings.last_engine.insert(path.clone(), s.engines[ix].path.clone())
             s.unsaved = true
             s.job(.SetEngine { project: path.clone(), association })
@@ -554,6 +586,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if ix < dirs.len() { let d = dirs.remove(ix) ?? return; dirs.insert(0, d) ?? return; set_folders(mut s, which, move dirs) }
         }
         .User { text } => { s.settings.github_user = move text; s.unsaved = true }
+        .LaunchWith { text } => { s.settings.launch_with = move text; s.unsaved = true }
         .Token { text } => s.token = move text
         .SaveGitHub => {
             let user = s.settings.github_user.trim().clone()
@@ -578,7 +611,7 @@ fn take(mut s: State, move copies: Vec<eam.download.Copy>) {
     let r = picked_release(s) ?? return s.note("${item.title} has nothing to download", true)
     let title = item.title.clone()
     // The list only needs what finds the download again, not every description.
-    s.download(.Release { item: eam.library.Item { description: "", ..item }, release: r.id.clone(), copies: move copies }, title)
+    s.download(.Release { item: eam.library.Item { description: "", ..item.sold_as(r) }, release: r.id.clone(), copies: move copies }, title)
 }
 
 fn took(mut s: State, move event: Event) {
@@ -590,16 +623,16 @@ fn took(mut s: State, move event: Event) {
             if is_new { s.loading = true; s.job(.Library) }
         }
         .SignedOut { why } => {
-            s.sign_in = .Out
-            s.session = .None
-            s.loading = false
+            s.clear_session()
             if !why.is_empty() { s.note(why, true) }
         }
-        .Items { items } => if s.sign_in is .In {
+        .Items { items: entries } => if s.sign_in is .In {
+            let items = eam.library.merged(entries)
             let all: Set<str> = Set.new()
             for i in items { for c in i.categories { let _ = all.insert(c.clone()) } }
             s.categories = [c.clone() for c in all.items_view()]
             s.categories.sort()
+            for i in items { for twin in i.twins { s.rename(twin, i.id) } }
             s.items = move items
             s.refilter()
             s.follow_link()
@@ -618,12 +651,21 @@ fn took(mut s: State, move event: Event) {
             s.note("It's in your library now", false)
             if s.sign_in is .In && !s.loading { s.loading = true; s.job(.Library) }
         }
-        .Local { engines, projects, have } => {
+        .Local { engines, projects, have, removable } => {
+            s.removable = move removable
             s.engines = move engines
+            if s.target is .Some(ix) {
+                s.target = .None
+                if ix < s.projects.len() {
+                    for i in 0..projects.len() {
+                        if projects[i].path == s.projects[ix].path { s.target = .Some(i); break }
+                    }
+                }
+                if s.target is .None { s.overwrite = false }
+            }
             s.projects = move projects
             s.have = Set.new()
             for h in have { let _ = s.have.insert(h.clone()) }
-            if s.target is .Some(ix) && ix >= s.projects.len() { s.target = .None }
             s.refilter()
         }
         .Logs { dir, logs } => if s.current_project() is .Some(p) && p.dir() == dir { s.logs = move logs }
@@ -634,10 +676,14 @@ fn took(mut s: State, move event: Event) {
             let dirs = folders(mut s, which)
             if !dirs.contains(path) { dirs.push(move path); set_folders(mut s, which, move dirs) }
         }
+        .PickedArchive { path } => match eam.engine.archive_version(path) {
+            .Some(version) => { let title = "Unreal Engine $version"; s.download(.EngineArchive { path }, title) }
+            .None => s.note("That isn't one of Epic's engine archives. They are called Linux_Unreal_Engine_5.7.3.zip or the like.", true)
+        }
         .Picture { .. } => {}
         .Note { text, bad } => {
             // The job that failed can't say which page waits for it.
-            if bad { s.fab_busy = false; s.offers_busy = false; s.tags_busy = false }
+            if bad { s.fab_busy = false; s.offers_busy = false; s.tags_busy = false; s.loading = false }
             if bad && s.sign_in is .Busy { s.sign_in = .Out }
             if bad && s.sign_in is .Unknown { s.sign_in = .Out }
             s.note(text, bad)

@@ -7,6 +7,8 @@ pub enum Work {
     Release { item: eam.library.Item, release: str, copies: Vec<eam.download.Copy> }
     EpicEngine { version: str }
     DockerEngine { tag: str }
+    /// An engine the user downloaded with a browser.
+    EngineArchive { path: str }
 }
 
 /// Which list of folders in the settings is meant.
@@ -19,7 +21,7 @@ pub enum Job {
     Resume
     SignIn { code: str }
     Renew
-    SignOut
+    SignOut { previous: Option<eam.auth.Session> }
     Library
     Picture { url: str }
     Search { search: eam.api.Search }
@@ -33,8 +35,11 @@ pub enum Job {
     Tags
     GitHub { user: str, token: str }
     Pick { which: Folders }
+    PickArchive
     Show { target: str }
+    OpenVault { release: str }
     Launch { engine: str, project: str }
+    DeleteEngine { path: str }
     SetEngine { project: str, association: str }
     /// Deletes a release from the vaults.
     Delete { release: str }
@@ -51,12 +56,13 @@ pub enum Event {
     Listings { page: eam.library.ListingPage, more: bool }
     Listing { uid: str, text: str }
     Claimed { uid: str }
-    Local { engines: Vec<eam.engine.Engine>, projects: Vec<eam.project.Project>, have: Vec<str> }
+    Local { engines: Vec<eam.engine.Engine>, projects: Vec<eam.project.Project>, have: Vec<str>, removable: Vec<str> = [] }
     Logs { dir: str, logs: Vec<eam.project.Log> }
     LogText { path: str, text: str }
     Offers { offers: Vec<eam.engine.Offer> }
     Tags { tags: Vec<str> }
     Picked { which: Folders, path: str }
+    PickedArchive { path: str }
     /// A picture on its way to the graphics card; the main loop keeps this one for itself.
     Picture { url: str, w: u32, h: u32, rgba: Vec<u8> }
     Note { text: str, bad: bool }

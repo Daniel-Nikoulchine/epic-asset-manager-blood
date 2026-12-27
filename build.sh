@@ -2,7 +2,7 @@
 # Builds build/epic-asset-manager. `./build.sh install` also puts it into ~/.local.
 set -eu
 cd "$(dirname "$0")"
-[ -f pkg/ui/package.blood ] && [ -f deps/wgpu/lib/libwgpu_native.so ] || ./setup.sh
+./setup.sh
 mkdir -p build/lib
 BLOOD_CC=$PWD/cc.sh blood build desktop -o build/epic-asset-manager
 cp deps/wgpu/lib/libwgpu_native.so build/lib/

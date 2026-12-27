@@ -308,11 +308,11 @@ def scroll(a):
 
 
 def pick(a):
-    """Decides what the next folder dialog answers."""
+    """Decides what the next folder or file dialog answers."""
     state(a)
     p = pathlib.Path(a.folder).resolve()
     if not p.is_relative_to(run_dir(a).resolve()): die(f"pick a folder below {run_dir(a)}")
-    p.mkdir(parents=True, exist_ok=True)
+    if not p.is_file(): p.mkdir(parents=True, exist_ok=True)
     (run_dir(a) / "pick").write_text(f"{p}\n"); print(f"NEXT DIALOG {p}")
 
 
