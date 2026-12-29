@@ -18,8 +18,6 @@ test "catalog answers" {
     assert i.releases[0].id == "Forest5"
     assert i.released() == "2022-01-01T00:00:00.000Z"
     assert i.engines() == ["5.10", "5.9", "5.0", "4.27"]
-    assert i.release_for("4.27") is .Some(r) && r.id == "Forest4"
-    assert i.release_for("4.0") is .None
     assert parse_catalog("{}", "id1")? is .None
 }
 

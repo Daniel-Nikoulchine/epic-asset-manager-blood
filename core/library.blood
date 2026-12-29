@@ -83,14 +83,6 @@ pub fn Item.engines(i: Item) -> Vec<str> {
     out
 }
 
-/// The newest release that supports engine `version`.
-pub fn Item.release_for(i: Item, version: str) -> Option<Release> {
-    for r in i.releases {
-        if r.engines.contains(version) { return .Some(r.clone()) }
-    }
-    .None
-}
-
 /// An entry of the store's asset list: what is owned, without any description.
 @derive(Eq, Show)
 pub struct Owned {

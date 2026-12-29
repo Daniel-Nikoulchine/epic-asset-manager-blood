@@ -119,7 +119,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
     let look = ui.app.WindowSpec.standard(1240.0, 800.0)
     sh.window_with(0u8, "Epic Asset Manager", ui.app.WindowSpec { theme: tone(s), ..look })
     sh.on_close(.Quit)
-    sh.on_change { i => .Resized { w: i.w, h: i.h } }
+    sh.on_change { i => .Resized { w: i.w } }
     sh.on_quit(.Quit)
     // Results are fetched often while something is under way, and hardly ever otherwise.
     if s.busy > 0 { sh.every("pump", std.time.millis(50), .Tick) } else { sh.every("minute", std.time.seconds(30), .Minute) }

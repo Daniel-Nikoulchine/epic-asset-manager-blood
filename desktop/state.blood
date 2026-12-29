@@ -48,7 +48,7 @@ pub enum Msg {
     Quit
     Tick
     Minute
-    Resized { w: f32, h: f32 }
+    Resized { w: f32 }
     From { event: Event }
     /// Opens or closes the dropdown `name`.
     Menu { name: str }
@@ -127,7 +127,6 @@ pub struct Note { pub id: u64, pub text: str, pub bad: bool }
 pub struct State {
     pub page: Page = .Library
     pub width: f32 = 1240.0
-    pub height: f32 = 800.0
     pub settings: eam.settings.Settings = eam.settings.Settings {}
     pub menu: str = ""
     pub question: Option<Question> = .None
@@ -426,7 +425,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Quit => cmds.quit()
         .Tick => {}
         .Minute => {}
-        .Resized { w, h } => { s.width = w; s.height = h }
+        .Resized { w } => s.width = w
         .From { event } => took(mut s, move event)
         .Menu { name } => s.menu = if s.menu == name { "" } else { name.clone() }
         .Dismiss { note } => s.notes.retain(|n| n.id != note)
