@@ -163,7 +163,7 @@ fn resume(tell: |move Event| -> ()) needs { Outside } fails { eam.api.Trouble } 
 struct Cached { items: Vec<eam.library.Item> }
 
 fn fetch_library(s: eam.auth.Session, places: eam.settings.Places, tell: |move Event| -> ()) needs { http.Client, std.sys.Fs } fails { eam.api.Trouble, std.sys.IoError } {
-    let file = std.path.join(places.cache, "library-${eam.manifest.sha1_hex(std.bytes.of_str(s.account_id))}.json")
+    let file = library_file(places, s)
     let cached = std.json.decode<Cached>(std.sys.Fs.read_text(file) ?? "") ?? Cached { items: [] }
     // What was there last time shows at once; the rest follows.
     if !cached.items.is_empty() { tell(.Items { items: cached.items.clone() }) }

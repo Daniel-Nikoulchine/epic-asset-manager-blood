@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(readlink -f "$0")")/../../../..
+binary=${EAM_BINARY:-"$root/build/epic-asset-manager"}
+if [ ! -x "$binary" ]; then
+    echo "Build Epic Asset Manager with ./build.sh or set EAM_BINARY to its executable." >&2
+    exit 127
+fi
+exec "$binary" --cli "$@"

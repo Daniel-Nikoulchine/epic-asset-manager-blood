@@ -34,3 +34,29 @@ The session and the GitHub token are kept in the system keyring only.
 - Plugins and games are filters in the library instead of pages of their own.
 - The accent colour can't be changed.
 - Interrupted downloads are marked, so they never count as complete, and continue where they stopped.
+
+## Command line
+
+Sign in once in the desktop app. The same binary runs without a window with
+`--cli`. Commands print JSON to stdout by default (a trailing `--json` is
+optional). Progress and errors go to stderr. Check the exit code before using results.
+
+    eam() { ./build/epic-asset-manager --cli "$@"; }
+    eam library sync
+    eam assets list
+    eam assets search "castle"
+    eam assets info ID
+    eam projects list
+    eam assets download ID RELEASE
+    eam assets install ID RELEASE --project "/absolute/path/Game.uproject"
+    eam downloads status
+
+Sync returns the merged item count. List, search (title or developer) and info
+read the desktop cache for the account in the keyring. Use the item's `id`
+and a `releases[].id` from its JSON. Check `engines` yourself before installing.
+Install accepts content assets and exact paths from projects list. It downloads
+missing data and skips existing files. Both transfer commands wait for completion
+and return the release ID. Avoid running another transfer for that release at
+the same time. Status lists complete and partial vault releases, not live jobs.
+
+Run `sh tests/cli.sh` after building for an offline test with a temporary home.

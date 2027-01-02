@@ -1,0 +1,4 @@
+interface:
+  display_name: "Epic Asset Manager"
+  short_description: "Find owned Fab assets and add them to Unreal projects"
+  default_prompt: "Use $epic-asset-manager to find compatible assets in my library for this Unreal project."

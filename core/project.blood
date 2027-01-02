@@ -4,7 +4,7 @@ namespace eam.project
 /// Projects sit near the top of the folders the user names; looking deeper would crawl content.
 const MAX_DEPTH: u64 = 4
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Project {
     /// The `.uproject` file.
     pub path: str

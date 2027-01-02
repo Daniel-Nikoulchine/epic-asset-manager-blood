@@ -1,0 +1,133 @@
+namespace eam.desktop
+
+fn library_file(p: eam.settings.Places, s: eam.auth.Session) -> str {
+    std.path.join(p.cache, "library-${eam.manifest.sha1_hex(std.bytes.of_str(s.account_id))}.json")
+}
+
+fn reject(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    1
+}
+
+struct Outcome { error: str = "", done: bool = false }
+
+fn execute(move job: Job, p: eam.settings.Places, board: std.sync.Shared<std.sync.Mutex<Board>>) -> Outcome needs { Outside, std.sys.Stdio } {
+    let result = std.sync.Shared.new_mutex(Outcome {})
+    work(move job, p, board) { move event =>
+        if event is .Progress { progress, .. } { std.sys.Stdio.eprintln("${progress.stage} ${progress.done}/${progress.total}") }
+        std.sync.Shared.with_mutex(result) { mut out =>
+            match event {
+                .SignedIn { session } => std.sync.Shared.with_mutex(board, { mut b => b.session = .Some(session.clone()) })
+                .SignedOut { .. } => out.error = "Sign in with the desktop app."
+                .Note { text, bad: true } => out.error = text.clone()
+                .Broke { why, .. } => out.error = why.clone()
+                .Ended { end: .Done, .. } => out.done = true
+                .Loaded => out.done = true
+                _ => {}
+            }
+        }
+    }
+    let answer = std.sync.Shared.with_mutex(result, { mut out => Outcome { error: out.error.clone(), done: out.done } })
+    std.sync.Shared.release_mutex(move result)
+    answer
+}
+
+fn cli(a: Vec<str>, p: eam.settings.Places) -> u8 needs { Outside, std.sys.Stdio } {
+    let usage = "epic-asset-manager --cli [library sync | projects list | assets list | assets search QUERY | assets info ID | assets download ID RELEASE | assets install ID RELEASE --project PATH | downloads status]"
+    if a.is_empty() || a[0] == "--help" { emit_json(usage); return 0 }
+    let n = if a[a.len()-1] == "--json" { a.len()-1 } else { a.len() }
+    if n < 2 { return reject(usage) }
+    let cmd = "${a[0]} ${a[1]}"
+    let sync = cmd == "library sync" && n == 2
+    let install = cmd == "assets install" && n == 6 && a[4] == "--project"
+    let transfer = install || (cmd == "assets download" && n == 4)
+    let settings = eam.settings.load(p) ?? return reject("Cannot load settings")
+    if cmd == "projects list" && n == 2 {
+        emit_json(std.json.encode(eam.project.scan(settings.projects)))
+        return 0
+    }
+    if !sync && !transfer && !(n == 2 && (cmd == "assets list" || cmd == "downloads status")) && !(n == 3 && (cmd == "assets search" || cmd == "assets info")) { return reject(usage) }
+    let board = std.sync.Shared.new_mutex(Board { settings: settings.clone() })
+    let code = run_cli(a, n, cmd, settings, p, board)
+    std.sync.Shared.release_mutex(move board)
+    code
+}
+
+fn run_cli(a: Vec<str>, n: u64, cmd: str, settings: eam.settings.Settings, p: eam.settings.Places, board: std.sync.Shared<std.sync.Mutex<Board>>) -> u8 needs { Outside, std.sys.Stdio } {
+    let sync = cmd == "library sync"
+    let install = cmd == "assets install"
+    let transfer = install || cmd == "assets download"
+    if sync {
+        let result = execute(.Resume, p, board)
+        if !result.error.is_empty() { return reject(result.error) }
+    }
+    let session: Option<eam.auth.Session> = if sync { std.sync.Shared.with_mutex(board, { mut b => b.session.clone() }) } else {
+        let saved = eam.system.recall(.Session) ?? return reject("Sign in with the desktop app.")
+        .Some(std.json.decode<eam.auth.Session>(saved) ?? return reject("Invalid session"))
+    }
+    let s = session ?? return reject("Sign in with the desktop app.")
+    if sync {
+        let result = execute(.Library, p, board)
+        if !result.error.is_empty() { return reject(result.error) }
+        if !result.done { return reject("Sync incomplete") }
+    }
+    let raw = std.sys.Fs.read_text(library_file(p, s)) ?? return reject("Run library sync first")
+    let cached = std.json.decode<Cached>(raw) ?? return reject("Invalid cache. Run library sync")
+    let items = eam.library.merged(cached.items)
+    if sync { emit_json(std.json.encode(items.len())); return 0 }
+    if cmd == "downloads status" {
+        let complete: Vec<str> = []
+        let partial: Vec<str> = []
+        for i in items { for r in i.releases {
+            if eam.settings.vault_copy(settings.vaults, r.id) is .Some(dir) {
+                if eam.download.is_complete(dir) { complete.push(r.id.clone()) } else { partial.push(r.id.clone()) }
+            }
+        } }
+        emit_json(std.json.encode(VaultStatus { complete, partial }))
+        return 0
+    }
+    if !transfer && cmd != "assets info" {
+        let filter = eam.library.Filter { search: if n == 3 { a[2].clone() } else { "" } }
+        let indices = eam.library.select(items, filter, |_i, _name| false)
+        emit_json(std.json.encode([items[ix].clone() for ix in indices]))
+        return 0
+    }
+    for i in items {
+        if i.id != a[2] && !i.twins.contains(a[2]) { continue }
+        if !transfer { emit_json(std.json.encode(i)); return 0 }
+        let copies: Vec<eam.download.Copy> = []
+        if install {
+            if !(i.kind is .Asset) { return reject("Only content assets can be added to a project") }
+            for project in eam.project.scan(settings.projects) {
+                if project.path == a[5] { copies.push(eam.download.Copy { dir: project.dir() }); break }
+            }
+            if copies.is_empty() { return reject("Use a path from projects list") }
+        }
+        for r in i.releases {
+            if r.id != a[3] || !eam.manifest.is_safe_name(r.id) { continue }
+            let local = match eam.settings.vault_copy(settings.vaults, r.id) {
+                .Some(dir) => eam.download.is_complete(dir)
+                .None => false
+            }
+            if !local {
+                let login = execute(.Resume, p, board)
+                if !login.error.is_empty() { return reject(login.error) }
+                let account = std.sync.Shared.with_mutex(board, { mut b => b.session.clone() }) ?? return reject("Sign in again")
+                if account.account_id != s.account_id { return reject("Account changed. Retry the command.") }
+            }
+            let job = Job.Download { task: 1, work: .Release { item: i.sold_as(r), release: r.id.clone(), copies: copies.clone() } }
+            let result = execute(move job, p, board)
+            if !result.error.is_empty() { return reject(result.error) }
+            if !result.done { return reject("Transfer incomplete") }
+            emit_json(std.json.encode(r.id))
+            return 0
+        }
+        return reject("Unknown release for this asset")
+    }
+    reject("Unknown asset")
+}
+
+@derive(std.Json)
+struct VaultStatus { complete: Vec<str>, partial: Vec<str> }
+
+fn emit_json(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }

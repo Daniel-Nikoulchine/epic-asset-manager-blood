@@ -9,6 +9,8 @@ const PICTURES: u64 = 300
 pub fn main() -> u8 {
     provide { http.Client.Host, ui.WindowHost } {
         let places = eam.settings.places()
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "--cli" { return cli(args.slice(1, args.len()), places) }
         let state = match move try eam.settings.load(places) {
             .Ok(settings) => State.start(move settings)
             .Err(e) => {
